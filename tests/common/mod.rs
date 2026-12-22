@@ -111,10 +111,13 @@ static TMUX_SERVER: LazyLock<TmuxServer> = LazyLock::new(|| {
 });
 
 /// A command that sees the tmux server in `dir`, and none of tb's variables.
+/// The shells that server starts save no history: it would go in the user's.
 fn with_tmux_dir(program: impl AsRef<OsStr>, dir: &Path) -> StdCommand {
     let mut command = StdCommand::new(program);
     command
         .env("TMUX_TMPDIR", dir)
+        .env("fish_history", "")
+        .env("HISTFILE", "")
         .env_remove("TMUX")
         .env_remove("TB_TEST_MODE")
         .env_remove("TB_SESSION_PREFIX");
