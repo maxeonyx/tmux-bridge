@@ -40,7 +40,7 @@ The repository-serialized run records the required `Ready` check, builds the rel
 
 The only reliable signal is **pane content** — what the human sees. tmux's local process metadata cannot see through SSH and only reflects the local client process, not the remote shell. Therefore:
 
-- All pane interaction uses only `tmux send-keys` and `tmux capture-pane`
+- All pane interaction uses only `tmux send-keys` and `tmux capture-pane`, plus what tmux knows of the pane itself: its cursor, and whether it is dead or in copy mode
 - Detection and probing must work through SSH — if it fails when the pane is an SSH session, it's broken
 - Treat tmux as a transport to the pane, not a source of truth about what's running in it
 
@@ -142,9 +142,20 @@ Format: `___START_$id___` and `___END_${id}_$exit_status___` where `$id` is rand
 
 - fish: `echo ___START_xxx___; <cmd>; echo ___END_xxx_{$status}___`
 - bash / `sh`: `echo ___START_xxx___; <cmd>; echo ___END_xxx_$?___`
-- unknown / not confident: fallback to `sh -c '...'`
+- unknown / not confident: `sh -c 'echo ___START_xxx___; trap : INT QUIT; sh -c "$(printf %b "$1")"; echo ___END_xxx_$?___' sh '<cmd>'`
+
+The fallback reads the same in every shell. The command keeps the terminal as its stdin, so the user can answer its prompts. It runs in a `sh` of its own, so `exit`, a syntax error or Ctrl+C still reaches the end marker. `tb launch` uses the same wrapper with a marker of its own.
+
+`<cmd>` is escaped for `printf %b` only where a shell, a line editor or a non-UTF-8 terminal would change it. With `--shell`, a command that can't be typed on one line before a `;` (it has a newline, a tab, a comment, `!`, or ends in an operator) goes the same way, through `eval`.
 
 The agent learns the shell from `tb info` (which probes via observable pane behavior only), then passes `--shell fish` (or `bash`, `sh`) to `tb run`. Without `--shell`, `tb run` uses the conservative `sh -c` fallback.
+
+### Sharing the pane with the user
+
+- A target is resolved to a pane ID once, so the user can move to another pane while a command runs. A session name must match exactly.
+- Text the user has half typed is cut before the command is sent (`C-k C-u`), and put back afterwards (`C-y`). A shell without a line editor can't put it back.
+- A pane in copy mode, or whose program has exited, is refused.
+- Wrapped lines are joined again when the pane is read, so a narrow pane doesn't split markers or output.
 
 ### Quoting principles
 
@@ -160,13 +171,15 @@ The human sees every command typed into their terminal. Quoting must be **correc
 
 1. No-output timeout (default 10s) - no new output for N seconds
 2. Overall timeout (default 120s) - total elapsed time
-3. Two-phase kill: SIGINT, wait 3s, SIGQUIT
+3. Two-phase kill: SIGINT, wait up to 3s, SIGQUIT if the command hasn't ended
+4. A command that is typed but not started is left alone, because the program in the foreground belongs to the user or to another agent. The message says that the command may still run
 
 ### Background task layout
 
 - `tb launch` splits the targeted pane directly
 - Task accounting uses `@tb_task`-tagged panes only
-- Maximum 6 concurrent background tasks per target scope
+- Maximum 6 concurrent background tasks per session, each with a name that no other task in the session has, in any window
+- `tb check` reports a task as finished only from its completion marker, never from what the pane looks like
 
 ## Error Messages
 

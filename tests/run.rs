@@ -340,27 +340,19 @@ mod run_dry_run_shell_quoting {
     }
 
     fn expected_single_arg_dry_run(script: &str) -> String {
-        expected_fallback_dry_run(&format!(
-            "echo ___START_dryrunid___; {}; echo ___END_dryrunid_$?___",
-            script
-        ))
+        expected_fallback_dry_run(script)
     }
 
-    fn expected_fallback_dry_run(inner_script: &str) -> String {
-        let inner_script = format!("{}", inner_script);
-        let encoded = inner_script
-            .bytes()
-            .map(|byte| format!(r#"\{:03o}"#, byte))
-            .collect::<String>();
+    fn expected_fallback_dry_run(script: &str) -> String {
+        let encoded = script.replace('\\', r"\0134").replace('\'', r"\0047");
 
-        format!("printf '%b' '{}' | sh\n", encoded)
+        format!(
+            "sh -c 'echo ___START_dryrunid___; trap : INT QUIT; sh -c \"$(printf %b \"$1\")\"; echo ___END_dryrunid_$?___' sh '{encoded}'\n"
+        )
     }
 
     fn expected_multi_arg_fallback_dry_run(command_text: &str) -> String {
-        expected_fallback_dry_run(&format!(
-            "echo ___START_dryrunid___; {}; echo ___END_dryrunid_$?___",
-            command_text
-        ))
+        expected_fallback_dry_run(command_text)
     }
 
     fn expected_direct_posix_dry_run(script: &str) -> String {

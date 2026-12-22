@@ -102,7 +102,7 @@ Background tasks split the targeted pane directly.
 
 - `tb launch -t my-session:1.2 -- ...` splits that pane
 - panes tagged with `@tb_task` are the only panes counted as tasks
-- Maximum 6 concurrent background tasks per target scope
+- Maximum 6 concurrent background tasks per session
 
 ### Why tmux?
 
@@ -139,7 +139,9 @@ When triggered:
 
 1. SIGINT (Ctrl+C)
 2. Wait 3 seconds
-3. SIGQUIT (Ctrl+\)
+3. SIGQUIT (Ctrl+\), if the command is still running
+
+A command that hasn't started is not interrupted: the pane is busy with something that belongs to the user or another agent.
 
 ## CLI Reference
 
@@ -207,7 +209,7 @@ $ tb check --target my-session:1.2 t1
 [output from the task pane]
 
 # If task has finished:
-Task t1 complete (exit 0).
+Task t1 finished with exit code 0.
 Close pane with: tb done --target my-session:1.2 t1
 
 # Capture the targeted pane

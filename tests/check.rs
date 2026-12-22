@@ -252,7 +252,7 @@ mod check_main_truncation {
 
         session.send_main_pane_command("seq 1 200");
 
-        session.wait_for_main_check_output(|stdout| stdout.contains("200"));
+        session.wait_for_main_check_output(|stdout| stdout.contains("\n200\n"));
 
         session
             .tb_command()
