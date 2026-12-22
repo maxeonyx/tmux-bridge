@@ -18,20 +18,20 @@ static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // Generic polling primitives.
 
-struct WaitStatus<T> {
+pub struct WaitStatus<T> {
     value: Option<T>,
     observed: String,
 }
 
 impl<T> WaitStatus<T> {
-    fn ready(value: T, observed: impl Into<String>) -> Self {
+    pub fn ready(value: T, observed: impl Into<String>) -> Self {
         Self {
             value: Some(value),
             observed: observed.into(),
         }
     }
 
-    fn pending(observed: impl Into<String>) -> Self {
+    pub fn pending(observed: impl Into<String>) -> Self {
         Self {
             value: None,
             observed: observed.into(),

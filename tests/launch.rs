@@ -198,6 +198,99 @@ mod launch_pane_splitting {
     }
 }
 
+mod launch_concurrently {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn simultaneous_launches_get_different_names_and_stop_at_six() {
+        let session = TestSession::new();
+
+        let outputs: Vec<_> = thread::scope(|scope| {
+            let launches: Vec<_> = (0..7)
+                .map(|_| {
+                    let mut launch = session.tb_command();
+                    launch.args(["launch", "--target", session.target(), "--", "sleep", "60"]);
+                    scope.spawn(move || launch.output().expect("tb launch should run"))
+                })
+                .collect();
+            launches
+                .into_iter()
+                .map(|launch| launch.join().expect("launch thread should finish"))
+                .collect()
+        });
+
+        let mut started: Vec<_> = outputs
+            .iter()
+            .filter_map(|output| {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                stdout.lines().next().map(str::to_string)
+            })
+            .collect();
+        started.sort();
+        let expected: Vec<_> = (1..=6).map(|n| format!("Task t{n} started.")).collect();
+        assert_eq!(started, expected, "{outputs:#?}");
+
+        let refused = outputs
+            .iter()
+            .find(|output| !output.status.success())
+            .expect("one launch should be refused");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("too many"),
+            "{refused:?}"
+        );
+
+        session.wait_for_pane_count(7);
+    }
+}
+
+mod launch_failure {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Launch with a `tmux` that fails any call whose arguments contain `text`.
+    fn assert_no_pane_is_left_when_tmux_fails_on(text: &str) {
+        let session = TestSession::new();
+        let bin = tempfile::tempdir().expect("tempdir should be created");
+        let path = std::env::var("PATH").expect("PATH should be set");
+        let tmux = bin.path().join("tmux");
+        std::fs::write(
+            &tmux,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *'{text}'*) exit 1 ;; esac\nPATH='{path}' exec tmux \"$@\"\n"
+            ),
+        )
+        .expect("tmux wrapper should be written");
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755))
+            .expect("tmux wrapper should be executable");
+
+        session
+            .tb_command()
+            .env("PATH", format!("{}:{path}", bin.path().display()))
+            .args(["launch", "--target", session.target(), "--", "sleep", "60"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("task pane"));
+
+        session.wait_for_pane_count(1);
+    }
+
+    #[test]
+    fn leaves_no_pane_when_the_name_cannot_be_set() {
+        assert_no_pane_is_left_when_tmux_fails_on("@tb_task ");
+    }
+
+    #[test]
+    fn leaves_no_pane_when_the_marker_cannot_be_set() {
+        assert_no_pane_is_left_when_tmux_fails_on("@tb_task_marker ");
+    }
+
+    #[test]
+    fn leaves_no_pane_when_the_command_cannot_be_sent() {
+        assert_no_pane_is_left_when_tmux_fails_on("send-keys");
+    }
+}
+
 mod launch_session_resolution {
     use super::*;
 
