@@ -86,6 +86,8 @@ Multiple arguments after `--` are treated as argv (each quoted individually).
 
 **Ask immediately** when a command triggers an authentication step (AWS SSO, sudo password, SSH key passphrase, browser OAuth, etc.). Don't silently wait or poll — use the question tool to ask the user to complete it. Wasted minutes waiting in silence are wasted context.
 
+A prompt waits for the user, and `tb run` interrupts the command after 10 seconds without output: for a command that will ask something, tell the user first and give a longer `--timeout`.
+
 If a `tb run` or `tb launch` command gets stuck (no output, timeout) because of a sudo prompt or other authentication step, **do not retry**. The user needs to complete the authentication interactively. Ask the user to authenticate, then retry.
 
 ## Pagers

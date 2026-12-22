@@ -15,6 +15,31 @@ const RUN_AFTER_HELP: &str = "Examples:\n  $ tb run --target a7x -- ls -la\n  $ 
 
 const LAUNCH_AFTER_HELP: &str = "Examples:\n  $ tb launch --target a7x -- npm run dev";
 
+const MAX_TASKS: usize = 6;
+
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Run tmux, whether or not it succeeds.
+///
+/// Without `-u`, and in an agent's non-UTF-8 locale, tmux prints tabs and every
+/// non-ASCII character as `_`.
+fn tmux_output(args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("tmux")
+        .arg("-u")
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to run tmux: {}", e))
+}
+
+/// Run tmux and return what it prints, or what it says went wrong.
+fn tmux(args: &[&str]) -> Result<String, String> {
+    let output = tmux_output(args)?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// Returns the tmux session prefix for this process.
 ///
 /// TB_SESSION_PREFIX is primarily for test isolation. TB_TEST_MODE keeps tests
@@ -307,8 +332,7 @@ fn cmd_start(session: Option<String>) -> Result<(), String> {
 
     let session_id = match session {
         Some(explicit_id) => {
-            // Check if session already exists
-            if session_exists(&explicit_id) {
+            if find_session(&tmux_session_name(&explicit_id))?.is_some() {
                 return Err(format!("Session '{}' already exists.", explicit_id));
             }
             explicit_id
@@ -316,42 +340,59 @@ fn cmd_start(session: Option<String>) -> Result<(), String> {
         None => generate_session_id()?,
     };
 
-    // Create the tmux session
-    let tmux_name = tmux_session_name(&session_id);
-    let status = Command::new("tmux")
-        .args(["new-session", "-d", "-s", &tmux_name])
-        .status()
-        .map_err(|e| format!("Failed to run tmux: {}", e))?;
+    let requested_name = tmux_session_name(&session_id);
+    let created = tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        &requested_name,
+        "-P",
+        "-F",
+        "#{session_id}\t#{session_name}",
+    ])
+    .map_err(|e| format!("Failed to create tmux session: {}", e))?;
+    let (tmux_id, name) = created
+        .trim_end()
+        .split_once('\t')
+        .ok_or_else(|| format!("Failed to read the new session's name from: {}", created))?;
 
-    if !status.success() {
-        return Err("Failed to create tmux session.".to_string());
-    }
+    // Some tmux versions change characters in the name, and a session of the
+    // user's own may already have the short one.
+    let target = if name != requested_name || find_session(&session_id)?.is_some() {
+        name
+    } else {
+        &session_id
+    };
 
     println!("Started session '{}'", session_id);
     println!();
     println!(
         "Tell your agent: tb run --target {} -- <command>",
-        session_id
+        quote_shell_arg(target, ShellKind::Unknown)
     );
     println!();
 
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
+    // Inside tmux, attaching is refused and switching is the equivalent
+    let show = match env::var_os("TMUX") {
+        Some(_) => "switch-client",
+        None => "attach-session",
+    };
+    let mut command = Command::new("tmux");
+    command.args([show, "-t", tmux_id]);
+
     #[cfg(unix)]
     {
-        // exec replaces this process with tmux attach
+        // exec replaces this process with tmux
         use std::os::unix::process::CommandExt;
-        let err = Command::new("tmux")
-            .args(["attach-session", "-t", &tmux_name])
-            .exec();
-        Err(format!("Failed to attach to session: {}", err))
+        Err(format!("Failed to attach to session: {}", command.exec()))
     }
 
     #[cfg(not(unix))]
     {
-        let status = Command::new("tmux")
-            .args(["attach-session", "-t", &tmux_name])
+        let status = command
             .status()
             .map_err(|e| format!("Failed to run tmux: {}", e))?;
 
@@ -363,13 +404,16 @@ fn cmd_start(session: Option<String>) -> Result<(), String> {
     }
 }
 
-/// Check if a session with the given ID already exists
-fn session_exists(session_id: &str) -> bool {
-    Command::new("tmux")
-        .args(["has-session", "-t", &tmux_session_name(session_id)])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// Find a session by its exact name; tmux's own lookup settles for a prefix.
+fn find_session(name: &str) -> Result<Option<String>, String> {
+    // It fails only when there is no server, and then there are no sessions
+    let output = tmux_output(&["list-sessions", "-F", "#{session_id}\t#{session_name}"])?;
+
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(_, session_name)| *session_name == name)
+        .map(|(id, _)| id.to_string()))
 }
 
 /// Generate a session ID with format: {first-free-letter}{random}{random}
@@ -377,22 +421,13 @@ fn generate_session_id() -> Result<String, String> {
     let prefix = session_prefix();
 
     // Get list of existing sessions with our prefix
-    let output = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output()
-        .map_err(|e| format!("Failed to list tmux sessions: {}", e))?;
+    let output = tmux_output(&["list-sessions", "-F", "#{session_name}"])?;
 
     // Extract used first letters from {prefix}{letter}** sessions
     let stdout = String::from_utf8_lossy(&output.stdout);
     let used_letters: HashSet<char> = stdout
         .lines()
-        .filter_map(|line| {
-            if line.starts_with(&prefix) && line.len() > prefix.len() {
-                line.chars().nth(prefix.len())
-            } else {
-                None
-            }
-        })
+        .filter_map(|line| line.strip_prefix(&prefix)?.chars().next())
         .collect();
 
     // Find first free letter
@@ -424,195 +459,289 @@ fn cmd_run(options: RunOptions) -> Result<(), String> {
     let shell_kind = shell.map(Into::into).unwrap_or(ShellKind::Unknown);
 
     if dry_run {
-        println!("{}", build_shell_command(&command, "dryrunid", shell_kind));
+        println!(
+            "{}",
+            build_shell_command(&command, "dryrunid", shell_kind).text
+        );
         return Ok(());
     }
 
-    let check_target = target.clone();
-    let tmux_target = resolve_tmux_target(target)?;
-    let check_target = check_target.unwrap_or_else(|| tmux_target.clone());
-
-    // Generate unique marker ID
-    let marker_id: String = {
-        let mut rng = rand::thread_rng();
-        (0..8)
-            .map(|_| {
-                let chars: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-                chars[rng.gen_range(0..chars.len())] as char
-            })
-            .collect()
-    };
-
-    let start_marker = format!("___START_{}___", marker_id);
-    let end_marker_prefix = format!("___END_{}_", marker_id);
-
-    // Build the shell command to inject
+    let target = resolve_target(target)?;
+    let marker_id = random_marker_id();
     let shell_command = build_shell_command(&command, &marker_id, shell_kind);
 
-    // Send the command to tmux
-    let status = Command::new("tmux")
-        .args(["send-keys", "-t", &tmux_target, &shell_command, "Enter"])
-        .status()
-        .map_err(|e| format!("Failed to send command to tmux: {}", e))?;
+    let cleared_text = clear_command_line(&target.pane)?;
+    tmux(&[
+        "send-keys",
+        "-t",
+        &target.pane,
+        &shell_command.text,
+        "Enter",
+    ])
+    .map_err(|e| format!("Failed to send command to tmux: {}", e))?;
 
-    if !status.success() {
-        return Err("Failed to send command to tmux.".to_string());
+    let run = wait_for_completion(&target, &shell_command, (timeout, max_time))?;
+
+    write_stdout(&truncate_output(&run.output, first, last))?;
+    if run.start_is_gone {
+        eprintln!(
+            "Note: the start of this output is gone from the pane, because it was cleared or is longer than the scrollback. This is what is left."
+        );
     }
 
-    poll_for_completion(
-        &tmux_target,
-        &check_target,
-        &start_marker,
-        &end_marker_prefix,
-        (timeout, max_time),
-        (first, last),
-    )
+    if cleared_text {
+        restore_command_line(&target.pane);
+    }
+
+    if run.exit_code != 0 {
+        std::process::exit(run.exit_code);
+    }
+    Ok(())
 }
 
-fn poll_for_completion(
-    tmux_target: &str,
-    check_target: &str,
-    start_marker: &str,
-    end_marker_prefix: &str,
+/// Wait for the command's end marker, or time out and exit.
+fn wait_for_completion(
+    target: &Target,
+    command: &ShellCommand,
     timeouts: (u64, u64),
-    output_window: (usize, usize),
-) -> Result<(), String> {
+) -> Result<FinishedRun, String> {
     let (timeout, max_time) = timeouts;
-    let (first, last) = output_window;
     let start_time = std::time::Instant::now();
     let mut last_output_time = start_time;
-    let mut last_output_len = 0;
-    let poll_interval = std::time::Duration::from_millis(100);
+    let mut last_content = String::new();
 
     loop {
-        std::thread::sleep(poll_interval);
+        std::thread::sleep(POLL_INTERVAL);
 
-        if start_time.elapsed().as_secs() >= max_time {
-            kill_running_command(tmux_target);
-            eprintln!("Timeout: max-time of {} seconds exceeded.", max_time);
-            std::process::exit(124);
+        let content = capture_pane(&target.pane).map_err(|e| {
+            format!(
+                "The pane closed before the command finished, so its exit status is unknown: {}",
+                e
+            )
+        })?;
+
+        if let Some(run) = find_finished_run(&content, &command.marker_id) {
+            return Ok(run);
         }
 
-        let output = capture_pane_scrollback(tmux_target)?;
-        let pane_content = String::from_utf8_lossy(&output.stdout);
-
-        if let Some(exit_code) = find_exit_code(&pane_content, end_marker_prefix) {
-            let cmd_output = extract_output(&pane_content, start_marker, end_marker_prefix);
-            print_output(&cmd_output, first, last);
-
-            if exit_code != 0 {
-                std::process::exit(exit_code);
-            }
-            return Ok(());
-        }
-
-        if pane_content.len() != last_output_len {
-            last_output_len = pane_content.len();
+        if content != last_content {
+            last_content = content;
             last_output_time = std::time::Instant::now();
         }
 
-        if last_output_time.elapsed().as_secs() >= timeout {
-            kill_running_command(tmux_target);
+        let max_time_exceeded = start_time.elapsed().as_secs() >= max_time;
+        if !max_time_exceeded && last_output_time.elapsed().as_secs() < timeout {
+            continue;
+        }
+
+        let interrupted = interrupt_command(&target.pane, command, &last_content);
+
+        if max_time_exceeded {
+            eprintln!("Timeout: max-time of {} seconds exceeded.", max_time);
+        } else {
             eprintln!("Timeout: no output for {} seconds.", timeout);
-            eprintln!("Check the pane first: tb check -t {}", check_target);
+        }
+        if interrupted {
+            eprintln!("The command was interrupted.");
+        } else {
+            eprintln!("The command has not started: the pane is busy with something else.");
             eprintln!(
-                "This may be a syntax error before markers completed, or a slow/silent command."
+                "It is still typed there and may run when that ends, so do not send it again."
+            );
+        }
+        eprintln!(
+            "Check the pane first: tb check -t {}",
+            quote_shell_arg(&target.name, ShellKind::Unknown)
+        );
+        if interrupted {
+            eprintln!(
+                "This may be a syntax error before markers completed, a prompt waiting for the user, or a slow/silent command."
             );
             eprintln!("Fix the command, or increase --timeout / emit progress output.");
-            std::process::exit(124);
         }
+        std::process::exit(124);
     }
 }
 
 fn cmd_info(target: Option<String>) -> Result<(), String> {
-    let tmux_target = resolve_tmux_target(target)?;
-    let assessment = probe_shell_assessment(&tmux_target)?;
+    let target = resolve_target(target)?;
+    let assessment = probe_shell_assessment(&target.pane)?;
     println!("{}", assessment.describe());
     Ok(())
 }
 
-fn is_special_tmux_target(target: &str) -> bool {
-    target.starts_with('%') || target.contains(':') || target.contains('.')
+/// One pane, by tmux's own IDs. A name is looked up once: what it means changes
+/// when the user moves to another pane or window.
+struct Target {
+    name: String,
+    pane: String,
+    session: String,
 }
 
-fn tmux_session_exists_literal(target: &str) -> bool {
-    let output = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|session_name| session_name == target),
-        _ => false,
-    }
-}
-
-fn tmux_pane_target_exists(target: &str) -> bool {
-    Command::new("tmux")
-        .args(["display-message", "-p", "-t", target, "#{pane_id}"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn resolve_tmux_target(target: Option<String>) -> Result<String, String> {
+fn resolve_target(target: Option<String>) -> Result<Target, String> {
     let target = target.ok_or_else(|| {
         "No target specified.\n\nUse --target TARGET.\nAsk the user which tmux target to use."
             .to_string()
     })?;
 
-    if is_special_tmux_target(&target) {
-        if tmux_pane_target_exists(&target) {
-            return Ok(target);
-        }
+    let session = match find_session(&target)? {
+        Some(id) => Some(id),
+        None => find_session(&tmux_session_name(&target))?,
+    };
+    let tmux_target = match session {
+        Some(id) => format!("{}:", id),
+        None if target.contains(['%', ':', '.']) => target.clone(),
+        None => return Err(target_not_found(&target)),
+    };
 
-        return Err(format!(
-            "Target '{}' not found.\n\nAsk the user which tmux target to use, or start a new bridge session with: tb start",
-            target
-        ));
-    }
+    // `display-message` takes the nearest thing for a target that isn't there,
+    // and `capture-pane` fails
+    let output = tmux(&[
+        "capture-pane",
+        "-p",
+        "-E",
+        "0",
+        "-t",
+        &tmux_target,
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        &tmux_target,
+        "#{session_id}\t#{pane_id}",
+    ])
+    .map_err(|_| target_not_found(&target))?;
+    let (session, pane) = output
+        .lines()
+        .last()
+        .and_then(|ids| ids.split_once('\t'))
+        .ok_or_else(|| target_not_found(&target))?;
 
-    if tmux_session_exists_literal(&target) {
-        return Ok(target);
-    }
+    Ok(Target {
+        pane: pane.to_string(),
+        session: session.to_string(),
+        name: target,
+    })
+}
 
-    let fallback_target = tmux_session_name(&target);
-    if tmux_session_exists_literal(&fallback_target) {
-        return Ok(fallback_target);
-    }
-
-    Err(format!(
+fn target_not_found(target: &str) -> String {
+    format!(
         "Target '{}' not found.\n\nAsk the user which tmux target to use, or start a new bridge session with: tb start",
         target
-    ))
+    )
 }
 
-fn split_target(tmux_target: &str) -> Result<String, String> {
-    let output = Command::new("tmux")
-        .args(["display-message", "-p", "-t", tmux_target, "#{pane_id}"])
-        .output()
-        .map_err(|e| format!("Failed to inspect tmux target: {}", e))?;
+/// The pane's whole scrollback, with the lines tmux wrapped joined up again.
+fn capture_pane(pane: &str) -> Result<String, String> {
+    tmux(&["capture-pane", "-p", "-J", "-S", "-", "-t", pane])
+}
 
-    if !output.status.success() {
-        return Err("Failed to inspect tmux target.".to_string());
+/// Where the cursor is, as (row, column), and the text of its line.
+fn read_cursor(pane: &str) -> Result<((usize, usize), String), String> {
+    let output = tmux(&[
+        "capture-pane",
+        "-p",
+        "-t",
+        pane,
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{cursor_y} #{cursor_x}",
+    ])?;
+    let mut lines: Vec<&str> = output.lines().collect();
+    let position = lines.pop().unwrap_or_default();
+
+    position
+        .split_once(' ')
+        .and_then(|(row, column)| Some((row.parse().ok()?, column.parse().ok()?)))
+        .map(|(row, column)| {
+            let line = lines.get(row).unwrap_or(&"").to_string();
+            ((row, column), line)
+        })
+        .ok_or_else(|| format!("Failed to read the cursor position from: {}", position))
+}
+
+/// Get the pane ready to be typed into, so that a command is never joined to
+/// what the user has half typed. Returns whether there was such text; the shell
+/// then holds it for `restore_command_line`.
+fn clear_command_line(pane: &str) -> Result<bool, String> {
+    let state = tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_dead} #{pane_in_mode}",
+    ])?;
+    match state.trim().split_once(' ') {
+        Some(("0", "0")) => {}
+        Some(("0", _)) => {
+            return Err(
+                "The target pane is in copy mode: the user is scrolling or selecting there, and typed text would act as copy-mode keys. Nothing was sent.\n\nAsk the user to leave copy mode (q), then try again."
+                    .to_string(),
+            );
+        }
+        _ => {
+            return Err(
+                "The program in the target pane has exited, so nothing there can run a command.\n\nAsk the user which tmux target to use, or start a new bridge session with: tb start"
+                    .to_string(),
+            );
+        }
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let (before, line) = read_cursor(pane)?;
+    if !has_typed_text(&line, before.1) {
+        return Ok(false);
+    }
+
+    tmux(&["send-keys", "-t", pane, "C-k", "C-u"])?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if read_cursor(pane)?.0 < before {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-fn capture_pane_scrollback(pane_target: &str) -> Result<std::process::Output, String> {
-    Command::new("tmux")
-        .args([
-            "capture-pane",
-            "-t",
-            pane_target,
-            "-p",
-            "-S",
-            "-32768", // Capture full scrollback
-        ])
-        .output()
-        .map_err(|e| format!("Failed to capture pane: {}", e))
+/// Whether the cursor's line holds more than an empty prompt. A wrong yes is
+/// harmless, so it is the answer to any prompt this doesn't recognise.
+fn has_typed_text(line: &str, column: usize) -> bool {
+    if line.chars().nth(column).is_some_and(|c| !c.is_whitespace()) {
+        return true;
+    }
+
+    let ends_prompt =
+        |c: char| matches!(c, '$' | '#' | '%' | '>') || !(c.is_ascii() || c.is_alphanumeric());
+    let before: Vec<char> = line.chars().take(column).collect();
+    let prompt_len = (0..before.len())
+        .find(|&i| ends_prompt(before[i]) && before.get(i + 1).is_none_or(|c| c.is_whitespace()))
+        .map_or(0, |i| i + 1);
+
+    before[prompt_len..]
+        .iter()
+        .any(|&c| !c.is_whitespace() && !ends_prompt(c))
+}
+
+/// Put back what `clear_command_line` took, once the shell shows its prompt.
+fn restore_command_line(pane: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        match read_cursor(pane) {
+            Ok(((_, 0), _)) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    let _ = tmux(&["send-keys", "-t", pane, "C-y"]);
+
+    // A shell with no line editor has nothing to put back, and echoes the key
+    std::thread::sleep(POLL_INTERVAL);
+    if read_cursor(pane).is_ok_and(|(_, line)| line.ends_with("^Y")) {
+        let _ = tmux(&["send-keys", "-t", pane, "BSpace"]);
+    }
 }
 
 fn shell_kind_from_argv0(argv0: &str) -> ShellKind {
@@ -629,47 +758,42 @@ fn shell_kind_from_argv0(argv0: &str) -> ShellKind {
     }
 }
 
-fn probe_shell_assessment(tmux_target: &str) -> Result<ShellAssessment, String> {
+fn probe_shell_assessment(pane: &str) -> Result<ShellAssessment, String> {
     let probe_marker = format!("___TB_INFO_PROBE_{}___", random_marker_id());
-    let status = Command::new("tmux")
-        .args([
-            "send-keys",
-            "-t",
-            tmux_target,
-            &probe_marker_command(&probe_marker),
-            "Enter",
-        ])
-        .status()
-        .map_err(|e| format!("Failed to send command to tmux: {}", e))?;
+    let cleared_text = clear_command_line(pane)?;
+    tmux(&[
+        "send-keys",
+        "-t",
+        pane,
+        &probe_marker_command(&probe_marker),
+        "Enter",
+    ])
+    .map_err(|e| format!("Failed to send command to tmux: {}", e))?;
 
-    if !status.success() {
-        return Err("Failed to send command to tmux.".to_string());
-    }
-
-    match wait_for_probe_signature(tmux_target, &probe_marker)? {
-        Some(kind) => Ok(ShellAssessment::confident(kind)),
+    match wait_for_probe_signature(pane, &probe_marker)? {
+        Some(kind) => {
+            if cleared_text {
+                restore_command_line(pane);
+            }
+            Ok(ShellAssessment::confident(kind))
+        }
         None => Ok(ShellAssessment::unknown()),
     }
 }
 
 fn probe_marker_command(marker: &str) -> String {
-    format!(
-        "printf '%s|%s|%s|%s\\n' {} \"$version\" \"$BASH_VERSION\" \"$0\"",
-        quote_shell_arg(marker)
-    )
+    format!("printf '%s|%s|%s|%s\\n' {marker} \"$version\" \"$BASH_VERSION\" \"$0\"")
 }
 
-fn wait_for_probe_signature(tmux_target: &str, marker: &str) -> Result<Option<ShellKind>, String> {
+fn wait_for_probe_signature(pane: &str, marker: &str) -> Result<Option<ShellKind>, String> {
     // Interactive shells wrapped behind another foreground process can take a
     // little longer to repaint the probe line on busy CI runners.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let poll_interval = std::time::Duration::from_millis(100);
     let marker_prefix = format!("{}|", marker);
 
     while std::time::Instant::now() < deadline {
-        std::thread::sleep(poll_interval);
-        let output = capture_pane_scrollback(tmux_target)?;
-        let pane_content = String::from_utf8_lossy(&output.stdout);
+        std::thread::sleep(POLL_INTERVAL);
+        let pane_content = capture_pane(pane)?;
 
         for line in pane_content.lines() {
             // Ignore echoed or wrapped command text that happens to contain the
@@ -691,10 +815,6 @@ fn parse_probe_signature(signature: &str) -> Option<ShellKind> {
     let bash_version = parts.next().unwrap_or("");
     let argv0 = parts.next().unwrap_or("");
 
-    if !fish_version.is_empty() {
-        return Some(ShellKind::Fish);
-    }
-
     let argv0_kind = shell_kind_from_argv0(argv0);
     if argv0_kind != ShellKind::Unknown {
         return Some(argv0_kind);
@@ -702,6 +822,11 @@ fn parse_probe_signature(signature: &str) -> Option<ShellKind> {
 
     if !bash_version.is_empty() {
         return Some(ShellKind::Bash);
+    }
+
+    // Any shell can have a variable called `version`, but only fish has no `$0`
+    if !fish_version.is_empty() && argv0.is_empty() {
+        return Some(ShellKind::Fish);
     }
 
     None
@@ -717,73 +842,135 @@ fn random_marker_id() -> String {
         .collect()
 }
 
-/// Build the shell command with markers
-fn build_shell_command(command: &[String], marker_id: &str, shell_kind: ShellKind) -> String {
-    let cmd_str = shell_command_text(command);
+/// What `tb run` types into the pane.
+struct ShellCommand {
+    text: String,
+    marker_id: String,
+    /// Whether an unclosed quote or block could leave the shell waiting for more
+    can_be_left_open: bool,
+}
 
-    match shell_kind {
-        ShellKind::Fish => build_direct_shell_command(&cmd_str, marker_id, "{$status}"),
-        ShellKind::Bash | ShellKind::Sh => build_direct_shell_command(&cmd_str, marker_id, "$?"),
-        ShellKind::Unknown => build_fallback_shell_command(&cmd_str, marker_id),
+/// Build the shell command with markers
+fn build_shell_command(command: &[String], marker_id: &str, shell_kind: ShellKind) -> ShellCommand {
+    let script = shell_command_text(command, shell_kind);
+    let start = start_marker(marker_id);
+    let end = end_marker_prefix(marker_id);
+
+    if shell_kind == ShellKind::Unknown {
+        return ShellCommand {
+            text: run_in_child_sh(
+                &format!("echo {start}"),
+                &script,
+                &format!("echo {end}$?___"),
+            ),
+            marker_id: marker_id.to_string(),
+            can_be_left_open: false,
+        };
+    }
+
+    let can_be_typed = can_be_typed_before_semicolon(&script, shell_kind);
+    let script = match shell_kind {
+        _ if can_be_typed => script,
+        ShellKind::Fish => format!(
+            "eval (printf %b '{}' | string collect)",
+            encode_for_printf(&script)
+        ),
+        _ => format!("eval \"$(printf %b '{}')\"", encode_for_printf(&script)),
+    };
+    let status = match shell_kind {
+        ShellKind::Fish => "{$status}",
+        _ => "$?",
+    };
+
+    ShellCommand {
+        text: format!("echo {start}; {script}; echo {end}{status}___"),
+        marker_id: marker_id.to_string(),
+        can_be_left_open: can_be_typed,
     }
 }
 
-fn build_direct_shell_command(command_text: &str, marker_id: &str, exit_status: &str) -> String {
+fn start_marker(marker_id: &str) -> String {
+    format!("___START_{}___", marker_id)
+}
+
+fn end_marker_prefix(marker_id: &str) -> String {
+    format!("___END_{}_", marker_id)
+}
+
+fn task_marker_prefix(marker_id: &str) -> String {
+    format!("___TB_TASK_DONE_{}_", marker_id)
+}
+
+/// Run `script` in a `sh` of its own, between `before` and `after`.
+///
+/// Every shell reads this line the same way, and the script keeps the terminal
+/// as its stdin. Its own `sh` means that `exit`, a syntax error or Ctrl+C ends
+/// only the script, and `after` still runs.
+fn run_in_child_sh(before: &str, script: &str, after: &str) -> String {
     format!(
-        "echo ___START_{marker_id}___; {command_text}; echo ___END_{marker_id}_{exit_status}___"
+        "sh -c '{before}; trap : INT QUIT; sh -c \"$(printf %b \"$1\")\"; {after}' sh '{}'",
+        encode_for_printf(script)
     )
 }
 
-fn build_fallback_shell_command(command_text: &str, marker_id: &str) -> String {
-    // Build the inner script that will run inside sh -c
-    // This script: echoes start marker, runs command, echoes end marker with exit status.
-    // Markers use only alphanumeric characters and underscores, so we keep them bare.
-    let inner_script = format!(
-        "echo ___START_{}___; {}; echo ___END_{}_$?___",
-        marker_id, command_text, marker_id
-    );
-
-    // Transport the inner script through the active shell as an octal-escaped
-    // byte stream, then let a fresh POSIX shell parse it. This keeps fallback
-    // behavior consistent across fish and POSIX shells without corrupting the
-    // exact script text that the inner `sh` should see.
-    let encoded_script = encode_shell_bytes(&inner_script);
-
-    format!("printf '%b' '{}' | sh", encoded_script)
-}
-
-fn encode_shell_bytes(s: &str) -> String {
-    let mut encoded = String::with_capacity(s.len() * 4);
-    for byte in s.bytes() {
-        encoded.push('\\');
-        encoded.push_str(&format!("{:03o}", byte));
+/// Encode text for `printf %b`, inside single quotes in any shell.
+///
+/// Only what a shell, a line editor or a non-UTF-8 terminal would change is
+/// escaped, so the user can still read the command.
+fn encode_for_printf(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'\\' | b'\'' => encoded.push_str(&format!("\\0{:03o}", byte)),
+            b' '..=b'~' => encoded.push(byte as char),
+            _ => encoded.push_str(&format!("\\0{:03o}", byte)),
+        }
     }
     encoded
 }
 
-fn shell_command_text(command: &[String]) -> String {
+/// Whether an interactive shell reads `script; ...` typed on one line as the
+/// same script. Tabs complete, newlines submit, `!` recalls history, and a
+/// comment or a trailing operator takes in what follows.
+fn can_be_typed_before_semicolon(script: &str, shell_kind: ShellKind) -> bool {
+    !script.trim().is_empty()
+        && !script.contains(|c: char| c.is_control() || c == '#')
+        && !script.trim_end().ends_with([';', '&', '|', '\\'])
+        && (shell_kind == ShellKind::Fish || !script.contains('!'))
+}
+
+fn shell_command_text(command: &[String], shell_kind: ShellKind) -> String {
     match command {
         [script] => script.clone(),
         _ => command
             .iter()
-            .map(|arg| quote_shell_arg(arg))
+            .map(|arg| quote_shell_arg(arg, shell_kind))
             .collect::<Vec<_>>()
             .join(" "),
     }
 }
 
-/// Quote one argv element for the inner `sh -c` script.
+/// Quote one argv element for the shell that will read it.
 ///
 /// We prefer the least noisy form that still preserves the exact argument:
 /// bare for shell-safe text, double quotes for whitespace/metacharacters,
 /// single quotes for literal shell symbols, and double quotes with escaping
 /// only when the argument itself contains a single quote.
-fn quote_shell_arg(s: &str) -> String {
+fn quote_shell_arg(s: &str, shell_kind: ShellKind) -> String {
     if is_bare_shell_arg(s) {
         return s.to_string();
     }
 
+    // Inside single quotes, fish still reads `\\` and `\'` as escapes
+    if shell_kind == ShellKind::Fish && s.contains(['\\', '\'']) {
+        return format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+    }
+
     if s.contains('\'') {
+        // Inside double quotes, `\!` keeps its backslash
+        if s.contains('!') {
+            return format!("'{}'", s.replace('\'', "'\\''"));
+        }
         return format!("\"{}\"", escape_for_double_quotes(s));
     }
 
@@ -815,203 +1002,269 @@ fn escape_for_double_quotes(s: &str) -> String {
         .replace('$', "\\$")
         .replace('`', "\\`")
         .replace('"', "\\\"")
-        .replace('!', "\\!")
 }
 
-/// Find exit code from end marker in output
-fn find_exit_code(content: &str, end_marker_prefix: &str) -> Option<i32> {
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix(end_marker_prefix) {
-            // Format: ___END_{id}_{exit_code}___
-            if let Some(end) = rest.find("___")
-                && let Ok(code) = rest[..end].parse::<i32>()
-            {
-                return Some(code);
-            }
-        }
-    }
-    None
+struct FinishedRun {
+    exit_code: i32,
+    output: String,
+    start_is_gone: bool,
 }
 
-/// Extract output between start and end markers
-fn extract_output(content: &str, start_marker: &str, end_marker_prefix: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut start_idx = None;
-    let mut end_idx = None;
+fn find_finished_run(content: &str, marker_id: &str) -> Option<FinishedRun> {
+    let (end, exit_code) = find_exit_code(content, &end_marker_prefix(marker_id))?;
+    let until_end = &content[..end];
+    let start = find_output_start(until_end, marker_id);
 
-    for (i, line) in lines.iter().enumerate() {
-        // Match lines that start with the marker (not just contain it)
-        if start_idx.is_none() && line.starts_with(start_marker) {
-            start_idx = Some(i + 1); // Start after the marker line
-        } else if start_idx.is_some() && line.starts_with(end_marker_prefix) {
-            end_idx = Some(i);
-            break;
+    Some(FinishedRun {
+        exit_code,
+        output: until_end[start.unwrap_or(0)..].to_string(),
+        start_is_gone: start.is_none(),
+    })
+}
+
+/// Find `{prefix}{exit_code}___`, and where it begins. It follows straight on
+/// from output with no final newline. The typed command holds the marker too,
+/// but with `$?` in place of the number.
+fn find_exit_code(content: &str, prefix: &str) -> Option<(usize, i32)> {
+    content.match_indices(prefix).find_map(|(index, _)| {
+        let (code, _) = content[index + prefix.len()..].split_once("___")?;
+        Some((index, code.parse().ok()?))
+    })
+}
+
+/// Find where the output begins: after the last line that ends with the start
+/// marker. In the typed command, more text follows it.
+fn find_output_start(content: &str, marker_id: &str) -> Option<usize> {
+    let marker = start_marker(marker_id);
+    let mut line_end = 0;
+    let mut start = None;
+
+    for line in content.split_inclusive('\n') {
+        line_end += line.len();
+        if line.trim_end().ends_with(&marker) {
+            start = Some(line_end);
         }
     }
+    start
+}
 
-    match (start_idx, end_idx) {
-        (Some(s), Some(e)) if s < e => lines[s..e].join("\n"),
-        _ => String::new(),
+/// Keep the first and last lines, and say how many went from between them.
+fn truncate_output(output: &str, first: usize, last: usize) -> String {
+    let lines: Vec<&str> = output.split_inclusive('\n').collect();
+    let truncated = lines.len().saturating_sub(first.saturating_add(last));
+    if truncated == 0 {
+        return output.to_string();
+    }
+
+    format!(
+        "{}\n... ({} lines truncated) ...\n\n{}",
+        lines[..first].concat(),
+        truncated,
+        lines[lines.len() - last..].concat()
+    )
+}
+
+/// A reader such as `head` may stop before the end, which is not a failure.
+fn write_stdout(text: &str) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+
+    let mut stdout = std::io::stdout();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => {
+            Err(format!("Failed to write the output: {}", e))
+        }
+        _ => Ok(()),
     }
 }
 
-/// Print output with truncation if needed
-fn print_output(output: &str, first: usize, last: usize) {
-    let lines: Vec<&str> = output.lines().collect();
-    let total = lines.len();
+/// Interrupt the command: SIGINT, then SIGQUIT if it runs on for 3 seconds.
+///
+/// Returns false, and does nothing, if the command is typed but not started:
+/// the program in the foreground is then the user's, or another agent's.
+fn interrupt_command(pane: &str, command: &ShellCommand, content: &str) -> bool {
+    let started = !content.contains(&start_marker(&command.marker_id))
+        || find_output_start(content, &command.marker_id).is_some();
 
-    if total <= first + last {
-        // No truncation needed
-        println!("{}", output);
-    } else {
-        // Print first N lines
-        for line in lines.iter().take(first) {
-            println!("{}", line);
-        }
-
-        let truncated = total - first - last;
-        println!("\n... ({} lines truncated) ...\n", truncated);
-
-        // Print last N lines
-        for line in lines.iter().skip(total - last) {
-            println!("{}", line);
+    if !started {
+        let at_open_prompt =
+            command.can_be_left_open && read_cursor(pane).is_ok_and(|((_, column), _)| column > 0);
+        if !at_open_prompt {
+            return false;
         }
     }
-}
 
-/// Kill running command in pane with SIGINT, then SIGQUIT
-fn kill_running_command(tmux_target: &str) {
-    // Send Ctrl+C (SIGINT)
-    let _ = Command::new("tmux")
-        .args(["send-keys", "-t", tmux_target, "C-c"])
-        .status();
+    // In copy mode, keys don't reach the command. Fails when it isn't.
+    let _ = tmux(&["send-keys", "-X", "-t", pane, "cancel"]);
+    let _ = tmux(&["send-keys", "-t", pane, "C-c"]);
 
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    if !started {
+        return true;
+    }
 
-    // Send Ctrl+\ (SIGQUIT) as backup
-    let _ = Command::new("tmux")
-        .args(["send-keys", "-t", tmux_target, "C-\\"])
-        .status();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(POLL_INTERVAL);
+        match capture_pane(pane) {
+            Ok(content) if find_finished_run(&content, &command.marker_id).is_none() => {}
+            _ => return true,
+        }
+    }
+
+    let _ = tmux(&["send-keys", "-t", pane, "C-\\"]);
+    true
 }
 
 fn cmd_launch(target: Option<String>, command: Vec<String>) -> Result<(), String> {
-    let tmux_target = resolve_tmux_target(target)?;
+    let target = resolve_target(target)?;
 
-    // Count existing task panes to get next task ID
-    let task_panes = list_panes_with_task_ids(&tmux_target)?;
-    let task_count = task_panes
-        .iter()
-        .filter(|(_, task_id)| !task_id.is_empty())
-        .count();
-
-    if task_count >= 6 {
-        return Err(
-            "Error: too many background tasks (max 6).\n\nClose a task with: tb done <task>"
-                .to_string(),
-        );
+    // Refuse before splitting, so the usual refusal never flashes up a pane
+    if list_task_panes(&target.session)?.len() >= MAX_TASKS {
+        return Err(too_many_tasks());
     }
 
-    let task_id = next_task_id(&task_panes)?;
+    let pane = tmux(&[
+        "split-window",
+        "-t",
+        &target.pane,
+        "-d",
+        "-Z", // Keep the user's zoom
+        "-l",
+        "5",
+        "-P",
+        "-F",
+        "#{pane_id}",
+    ])
+    .map_err(|e| format!("Failed to create task pane: {}", e))?;
+    let pane = pane.trim();
 
-    let split_target = split_target(&tmux_target)?;
-
-    let status = Command::new("tmux")
-        .args([
-            "split-window",
-            "-t",
-            &split_target,
-            "-d",
-            "-l",
-            "5",
-            "-P",
-            "-F",
-            "#{pane_id}",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to create task pane: {}", e))?;
-
-    if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
-        return Err(format!("Failed to create task pane: {}", stderr));
-    }
-
-    let pane_target = String::from_utf8_lossy(&status.stdout).trim().to_string();
-
-    // Build a command that records the real exit status using a random marker.
-    // The command itself runs in a child `sh`, so `exit`, syntax errors, and
-    // other early termination cannot skip the completion record.
-    let marker_id = random_marker_id();
-    let cmd_str = build_task_command(&command, &marker_id);
-
-    // Bind both identifiers to the pane before starting the command. The
-    // marker option lets `tb check` distinguish our completion record from
-    // arbitrary task output.
-    let task_option_status = Command::new("tmux")
-        .args(["set-option", "-p", "-t", &pane_target, "@tb_task", &task_id])
-        .status()
-        .map_err(|e| format!("Failed to identify task pane: {}", e))?;
-    let marker_option_status = Command::new("tmux")
-        .args([
-            "set-option",
-            "-p",
-            "-t",
-            &pane_target,
-            "@tb_task_marker",
-            &marker_id,
-        ])
-        .status()
-        .map_err(|e| format!("Failed to identify task pane: {}", e))?;
-
-    if !task_option_status.success() || !marker_option_status.success() {
-        return Err("Failed to identify task pane.".to_string());
-    }
-
-    // Send the command to the new pane
-    let status = Command::new("tmux")
-        .args(["send-keys", "-t", &pane_target, &cmd_str, "Enter"])
-        .status()
-        .map_err(|e| format!("Failed to send command to task pane: {}", e))?;
-
-    if !status.success() {
-        return Err("Failed to send command to task pane.".to_string());
-    }
+    let task_id = start_task(pane, &command).map_err(|e| match kill_pane(pane) {
+        Ok(()) => e,
+        Err(kill_error) => format!("{}\n{}", e, kill_error),
+    })?;
 
     println!("Task {} started.", task_id);
     println!(
         "Check status with: tb check --target {} {}",
-        tmux_target, task_id
+        quote_shell_arg(&target.name, ShellKind::Unknown),
+        task_id
     );
 
     Ok(())
 }
 
-fn build_task_command(command: &[String], marker_id: &str) -> String {
-    let command_text = shell_command_text(command);
-    let encoded_command = encode_shell_bytes(&command_text);
-    let wrapper = format!(
-        "printf '%b' '{}' | sh; tb_status=$?; printf '\\n___TB_TASK_DONE_{}_%s___\\n' \"$tb_status\"; exit \"$tb_status\"",
-        encoded_command, marker_id
-    );
+/// Name the new pane and send it the command. Returns the task ID.
+fn start_task(pane: &str, command: &[String]) -> Result<String, String> {
+    let marker_id = random_marker_id();
+    let task_command = build_task_command(command, &marker_id);
 
-    // Transport the wrapper through whichever interactive shell owns the
-    // pane, then use POSIX `sh` for predictable status handling.
-    let encoded_wrapper = encode_shell_bytes(&wrapper);
-    format!("printf '%b' '{}' | sh", encoded_wrapper)
+    // Bind both identifiers to the pane before starting the command. The
+    // marker option lets `tb check` distinguish our completion record from
+    // arbitrary task output. A window with synchronised panes would otherwise
+    // type the command into every pane.
+    tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        pane,
+        "@tb_task_marker",
+        &marker_id,
+        ";",
+        "set-option",
+        "-p",
+        "-t",
+        pane,
+        "synchronize-panes",
+        "off",
+    ])
+    .map_err(|e| format!("Failed to identify task pane: {}", e))?;
+
+    let task_id = claim_task_id(pane)?;
+
+    // Until the shell takes over the terminal, a line is cut at 4096 bytes
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline
+        && capture_pane(pane).is_ok_and(|content| content.trim().is_empty())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    tmux(&["send-keys", "-t", pane, &task_command, "Enter"])
+        .map_err(|e| format!("Failed to send command to task pane: {}", e))?;
+
+    Ok(task_id)
 }
 
-fn next_task_id(task_panes: &[(String, String)]) -> Result<String, String> {
-    let used_ids: HashSet<usize> = task_panes
-        .iter()
-        .filter_map(|(_, task_id)| task_id.strip_prefix('t')?.parse::<usize>().ok())
-        .collect();
+/// Tag the pane with the first task ID that no pane in its session has.
+///
+/// tmux runs one client's command sequence without interleaving another's, so
+/// checking and tagging in one sequence keeps simultaneous launches apart.
+fn claim_task_id(pane: &str) -> Result<String, String> {
+    let mut sequence: Vec<String> = Vec::new();
+    for n in 1..=MAX_TASKS {
+        let named_or_taken =
+            format!("#{{||:#{{@tb_task}},#{{m:*1*,#{{W:#{{P:#{{==:#{{@tb_task}},t{n}}}}}}}}}}}");
+        let claim = format!("set-option -p -t {pane} @tb_task t{n}");
+        sequence.extend(
+            [
+                "if-shell",
+                "-F",
+                "-t",
+                pane,
+                &named_or_taken,
+                "",
+                &claim,
+                ";",
+            ]
+            .map(str::to_string),
+        );
+    }
+    sequence.extend(["display-message", "-p", "-t", pane, "#{@tb_task}"].map(str::to_string));
 
-    (1..=6)
-        .find(|candidate| !used_ids.contains(candidate))
-        .map(|candidate| format!("t{}", candidate))
-        .ok_or_else(|| {
-            "Error: too many background tasks (max 6).\n\nClose a task with: tb done <task>"
-                .to_string()
-        })
+    let sequence: Vec<&str> = sequence.iter().map(String::as_str).collect();
+    let task_id = tmux(&sequence).map_err(|e| format!("Failed to name task pane: {}", e))?;
+
+    match task_id.trim() {
+        "" => Err(too_many_tasks()),
+        task_id => Ok(task_id.to_string()),
+    }
+}
+
+/// Close the pane. tmux unzooms the window for that, so zoom it again.
+fn kill_pane(pane: &str) -> Result<(), String> {
+    let close = |e| format!("Failed to close task pane {}: {}", pane, e);
+    let zoomed_window = tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{?#{&&:#{window_zoomed_flag},#{!=:#{pane_active},1}},#{window_id},}",
+    ])
+    .map_err(close)?;
+
+    tmux(&["kill-pane", "-t", pane]).map_err(close)?;
+
+    if !zoomed_window.trim().is_empty() {
+        let _ = tmux(&["resize-pane", "-Z", "-t", zoomed_window.trim()]);
+    }
+    Ok(())
+}
+
+fn too_many_tasks() -> String {
+    format!(
+        "Error: too many background tasks (max {MAX_TASKS}).\n\nClose a task with: tb done <task>"
+    )
+}
+
+fn build_task_command(command: &[String], marker_id: &str) -> String {
+    let marker = task_marker_prefix(marker_id);
+    run_in_child_sh(
+        ":",
+        &shell_command_text(command, ShellKind::Unknown),
+        &format!("tb_status=$?; echo; echo {marker}${{tb_status}}___; exit $tb_status"),
+    )
 }
 
 fn cmd_check(
@@ -1020,189 +1273,72 @@ fn cmd_check(
     first: usize,
     last: usize,
 ) -> Result<(), String> {
-    let tmux_target = resolve_tmux_target(target)?;
+    let target = resolve_target(target)?;
 
-    let (pane_id, task) = match task {
-        Some(task) => (find_task_pane(&tmux_target, &task)?, Some(task)),
-        None => (tmux_target.clone(), None),
+    let pane = match &task {
+        Some(task) => find_task_pane(&target.session, task)?,
+        None => target.pane,
     };
 
-    // Capture pane content
-    let output = capture_pane_scrollback(&pane_id)?;
+    let content = capture_pane(&pane).map_err(|e| format!("Failed to read the pane: {}", e))?;
 
-    if !output.status.success() {
-        return match task {
-            Some(task) => Err(format!("Task {} not found or pane inaccessible.", task)),
-            None => Err("Main pane not found or pane inaccessible.".to_string()),
-        };
-    }
+    // Below the cursor, the screen is blank lines
+    let mut report = truncate_output(&format!("{}\n", content.trim_end()), first, last);
 
-    let pane_content = String::from_utf8_lossy(&output.stdout);
-
-    // Print the pane content (with truncation)
-    print_output(&pane_content, first, last);
-
-    if let Some(task) = task.as_deref() {
-        let marker_id = task_marker_for_pane(&pane_id);
-        report_task_check_status(task, &tmux_target, &pane_content, marker_id.as_deref());
-    }
-
-    Ok(())
-}
-
-fn report_task_check_status(
-    task: &str,
-    tmux_target: &str,
-    pane_content: &str,
-    marker_id: Option<&str>,
-) {
-    if is_process_running(pane_content) {
-        return;
-    }
-
-    let exit_code = marker_id.and_then(|marker_id| find_task_exit_code(pane_content, marker_id));
-
-    println!();
-    match exit_code {
-        Some(code) => println!("Task {} finished with exit code {}.", task, code),
-        None => println!("Task {} appears complete.", task),
-    }
-    println!("Close pane with: tb done --target {} {}", tmux_target, task);
-}
-
-fn task_marker_for_pane(pane_id: &str) -> Option<String> {
-    let output = Command::new("tmux")
-        .args(["display-message", "-p", "-t", pane_id, "#{@tb_task_marker}"])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let marker = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!marker.is_empty()).then_some(marker)
-}
-
-/// Check if a process is still running in a pane
-/// Returns true if likely running, false if likely finished
-fn is_process_running(pane_content: &str) -> bool {
-    let lines: Vec<&str> = pane_content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-
-    // If no content, assume running (just started)
-    if lines.is_empty() {
-        return true;
-    }
-
-    // Check last line for common shell prompt patterns
-    // This is a heuristic and won't be perfect
-    let last_line = lines.last().unwrap_or(&"");
-
-    // Prompts may be a bare character (`>` in fish), end with a prompt
-    // character, or include path/user context before it.
-    let trimmed = last_line.trim_end();
-    let has_prompt_ending = matches!(trimmed, "$" | "#" | ">" | "%")
-        || trimmed.ends_with("$ ")
-        || trimmed.ends_with("# ")
-        || trimmed.ends_with("> ")
-        || trimmed.ends_with("% ")
-        || trimmed.ends_with('$')
-        || trimmed.ends_with('#')
-        || trimmed.ends_with('>')
-        || trimmed.ends_with('%');
-
-    !has_prompt_ending
-}
-
-/// Find the exact completion record for this task's random marker.
-fn find_task_exit_code(pane_content: &str, marker_id: &str) -> Option<i32> {
-    let prefix = format!("___TB_TASK_DONE_{}_", marker_id);
-
-    for line in pane_content.lines().rev() {
-        let record = line.trim();
-        if let Some(code) = record
-            .strip_prefix(&prefix)
-            .and_then(|record| record.strip_suffix("___"))
-        {
-            return code.parse::<i32>().ok();
+    if let Some(task) = task {
+        let marker_id = tmux(&["display-message", "-p", "-t", &pane, "#{@tb_task_marker}"])?;
+        if let Some((_, code)) = find_exit_code(&content, &task_marker_prefix(marker_id.trim())) {
+            report.push_str(&format!(
+                "\nTask {} finished with exit code {}.\nClose pane with: tb done --target {} {}\n",
+                task,
+                code,
+                quote_shell_arg(&target.name, ShellKind::Unknown),
+                task
+            ));
         }
     }
-    None
+
+    write_stdout(&report)
 }
 
 fn cmd_done(task: String, target: Option<String>) -> Result<(), String> {
-    let tmux_target = resolve_tmux_target(target)?;
-
-    // Find the pane with the matching task title
-    let pane_id = find_task_pane(&tmux_target, &task)?;
-
-    // Kill the pane
-    let status = Command::new("tmux")
-        .args(["kill-pane", "-t", &pane_id])
-        .status()
-        .map_err(|e| format!("Failed to close task pane: {}", e))?;
-
-    if !status.success() {
-        return Err(format!("Failed to close task {}.", task));
-    }
+    let target = resolve_target(target)?;
+    kill_pane(&find_task_pane(&target.session, &task)?)?;
 
     println!("Closed task {}.", task);
 
     Ok(())
 }
 
-/// Find pane ID for a task by its @tb_task option
-fn list_panes_with_task_ids(tmux_target: &str) -> Result<Vec<(String, String)>, String> {
-    let scope = pane_list_scope(tmux_target)?;
-    let output = Command::new("tmux")
-        .args(["list-panes", "-t", &scope, "-F", "#{pane_id}\t#{@tb_task}"])
-        .output()
-        .map_err(|e| format!("Failed to list panes: {}", e))?;
+/// The session's task panes, in any window: each pane's ID and task ID.
+fn list_task_panes(session: &str) -> Result<Vec<(String, String)>, String> {
+    let panes = tmux(&[
+        "list-panes",
+        "-s",
+        "-t",
+        session,
+        "-F",
+        "#{pane_id}\t#{@tb_task}",
+    ])
+    .map_err(|e| format!("Failed to list panes: {}", e))?;
 
-    if !output.status.success() {
-        return Err("Failed to list panes.".to_string());
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout)
+    Ok(panes
         .lines()
-        .filter_map(|line| {
-            line.split_once('\t')
-                .map(|(pane_id, task_id)| (pane_id.to_string(), task_id.to_string()))
-        })
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, task_id)| !task_id.is_empty())
+        .map(|(pane, task_id)| (pane.to_string(), task_id.to_string()))
         .collect())
 }
 
-fn pane_list_scope(tmux_target: &str) -> Result<String, String> {
-    let output = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            tmux_target,
-            "#{session_name}:#{window_index}",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to inspect tmux target: {}", e))?;
-
-    if !output.status.success() {
-        return Err("Failed to inspect tmux target.".to_string());
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn find_task_pane(tmux_target: &str, task: &str) -> Result<String, String> {
-    for (pane_id, task_id) in list_panes_with_task_ids(tmux_target)? {
-        if task_id == task {
-            return Ok(pane_id);
-        }
-    }
-
-    Err(format!(
-        "Task {} not found.\n\nLaunch a task with: tb launch --target TARGET -- <command>",
-        task
-    ))
+fn find_task_pane(session: &str, task: &str) -> Result<String, String> {
+    list_task_panes(session)?
+        .into_iter()
+        .find(|(_, task_id)| task_id == task)
+        .map(|(pane, _)| pane)
+        .ok_or_else(|| {
+            format!(
+                "Task {} not found.\n\nLaunch a task with: tb launch --target TARGET -- <command>",
+                task
+            )
+        })
 }

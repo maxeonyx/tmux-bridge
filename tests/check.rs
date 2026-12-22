@@ -4,9 +4,8 @@
 
 mod common;
 
-use common::{TestSession, tb_cmd};
+use common::{TestSession, tb_cmd, tmux};
 use predicates::prelude::*;
-use std::process::Command as StdCommand;
 
 mod check_output {
     use super::*;
@@ -161,7 +160,7 @@ mod check_main_output {
     fn captures_exact_target_pane_without_task_id() {
         let session = TestSession::new();
 
-        let split = StdCommand::new("tmux")
+        let split = tmux()
             .args([
                 "split-window",
                 "-t",
@@ -183,7 +182,7 @@ mod check_main_output {
 
         session.send_main_pane_command("echo original pane marker");
 
-        let send_split = StdCommand::new("tmux")
+        let send_split = tmux()
             .args([
                 "send-keys",
                 "-t",
@@ -253,7 +252,7 @@ mod check_main_truncation {
 
         session.send_main_pane_command("seq 1 200");
 
-        session.wait_for_main_check_output(|stdout| stdout.contains("200"));
+        session.wait_for_main_check_output(|stdout| stdout.contains("\n200\n"));
 
         session
             .tb_command()
@@ -294,5 +293,90 @@ mod check_errors {
             .assert()
             .failure()
             .stderr(predicate::str::contains("No target specified"));
+    }
+}
+
+mod check_task_state {
+    use super::*;
+
+    #[test]
+    fn a_running_task_that_prints_a_prompt_character_is_not_complete() {
+        let session = TestSession::new();
+        let task_id = session.launch_task(&["sh", "-c", "echo so far 50%; sleep 60"]);
+
+        let stdout = session.wait_for_check_output(&task_id, |stdout| {
+            stdout.trim_end().ends_with("so far 50%") || stdout.contains("tb done")
+        });
+        assert!(!stdout.contains("tb done"), "{stdout}");
+    }
+
+    #[test]
+    fn a_finished_task_is_reported_whatever_the_prompt() {
+        let session = TestSession::new();
+        session.tmux(&[
+            "set-option",
+            "-g",
+            "default-command",
+            "env PS1='ready: ' sh",
+        ]);
+        let task_id = session.launch_task(&["true"]);
+
+        session.wait_for_check_output(&task_id, |stdout| {
+            stdout.contains("finished with exit code 0")
+        });
+    }
+
+    #[test]
+    fn a_task_the_user_interrupts_is_finished() {
+        let session = TestSession::new();
+        let task_id = session.launch_task(&["sh", "-c", "echo WAITING; sleep 60"]);
+        session.wait_for_check_output(&task_id, |stdout| stdout.contains("WAITING\n"));
+
+        let panes = session.tmux(&[
+            "list-panes",
+            "-t",
+            &session.tmux_name(),
+            "-f",
+            "#{@tb_task}",
+            "-F",
+            "#{pane_id}",
+        ]);
+        session.tmux(&["send-keys", "-t", &panes, "C-c"]);
+
+        session.wait_for_check_output(&task_id, |stdout| {
+            stdout.contains("finished with exit code 130")
+        });
+    }
+
+    #[test]
+    fn tasks_are_found_from_another_window() {
+        let session = TestSession::new();
+        let first = session.launch_task(&["sh", "-c", "echo FIRST; sleep 60"]);
+        session.tmux(&["new-window", "-t", &format!("{}:", session.tmux_name())]);
+        let second = session.launch_task(&["sh", "-c", "echo SECOND; sleep 60"]);
+
+        assert_ne!(first, second);
+        session.wait_for_check_output(&first, |stdout| stdout.contains("FIRST\n"));
+        session.wait_for_check_output(&second, |stdout| stdout.contains("SECOND\n"));
+    }
+}
+
+mod check_blank_lines {
+    use super::*;
+
+    #[test]
+    fn the_last_lines_are_not_the_blank_ones_below_the_cursor() {
+        let session = TestSession::new();
+        session.enter_shell("sh");
+        session.send_main_pane_command("seq 1 100; clear; echo LATEST");
+        session.wait_for_main_check_output(|stdout| stdout.contains("LATEST\n"));
+
+        session
+            .tb_command()
+            .args(["check", "--target", session.target()])
+            .args(["--first", "0", "--last", "2"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("LATEST\n"));
     }
 }

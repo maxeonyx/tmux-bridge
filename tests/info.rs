@@ -130,4 +130,18 @@ mod info_shell_assessment {
             .stdout(predicate::str::contains("unsafe"))
             .stdout(predicate::str::contains("Foreground command").not());
     }
+
+    #[test]
+    fn a_variable_called_version_does_not_make_bash_look_like_fish() {
+        let session = TestSession::new();
+        session.enter_shell("bash");
+        session.send_main_pane_command("version=1.2.3");
+
+        session
+            .tb_command()
+            .args(["info", "--target", session.target()])
+            .assert()
+            .success()
+            .stdout("Shell assessment: bash (confident)\n");
+    }
 }
