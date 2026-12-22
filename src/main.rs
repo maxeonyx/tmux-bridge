@@ -15,6 +15,8 @@ const RUN_AFTER_HELP: &str = "Examples:\n  $ tb run --target a7x -- ls -la\n  $ 
 
 const LAUNCH_AFTER_HELP: &str = "Examples:\n  $ tb launch --target a7x -- npm run dev";
 
+const MAX_TASKS: usize = 6;
+
 /// Returns the tmux session prefix for this process.
 ///
 /// TB_SESSION_PREFIX is primarily for test isolation. TB_TEST_MODE keeps tests
@@ -897,21 +899,16 @@ fn kill_running_command(tmux_target: &str) {
 fn cmd_launch(target: Option<String>, command: Vec<String>) -> Result<(), String> {
     let tmux_target = resolve_tmux_target(target)?;
 
-    // Count existing task panes to get next task ID
+    // Refuse before splitting, so the usual refusal never flashes up a pane
     let task_panes = list_panes_with_task_ids(&tmux_target)?;
     let task_count = task_panes
         .iter()
         .filter(|(_, task_id)| !task_id.is_empty())
         .count();
 
-    if task_count >= 6 {
-        return Err(
-            "Error: too many background tasks (max 6).\n\nClose a task with: tb done <task>"
-                .to_string(),
-        );
+    if task_count >= MAX_TASKS {
+        return Err(too_many_tasks());
     }
-
-    let task_id = next_task_id(&task_panes)?;
 
     let split_target = split_target(&tmux_target)?;
 
@@ -937,44 +934,11 @@ fn cmd_launch(target: Option<String>, command: Vec<String>) -> Result<(), String
 
     let pane_target = String::from_utf8_lossy(&status.stdout).trim().to_string();
 
-    // Build a command that records the real exit status using a random marker.
-    // The command itself runs in a child `sh`, so `exit`, syntax errors, and
-    // other early termination cannot skip the completion record.
-    let marker_id = random_marker_id();
-    let cmd_str = build_task_command(&command, &marker_id);
-
-    // Bind both identifiers to the pane before starting the command. The
-    // marker option lets `tb check` distinguish our completion record from
-    // arbitrary task output.
-    let task_option_status = Command::new("tmux")
-        .args(["set-option", "-p", "-t", &pane_target, "@tb_task", &task_id])
-        .status()
-        .map_err(|e| format!("Failed to identify task pane: {}", e))?;
-    let marker_option_status = Command::new("tmux")
-        .args([
-            "set-option",
-            "-p",
-            "-t",
-            &pane_target,
-            "@tb_task_marker",
-            &marker_id,
-        ])
-        .status()
-        .map_err(|e| format!("Failed to identify task pane: {}", e))?;
-
-    if !task_option_status.success() || !marker_option_status.success() {
-        return Err("Failed to identify task pane.".to_string());
-    }
-
-    // Send the command to the new pane
-    let status = Command::new("tmux")
-        .args(["send-keys", "-t", &pane_target, &cmd_str, "Enter"])
-        .status()
-        .map_err(|e| format!("Failed to send command to task pane: {}", e))?;
-
-    if !status.success() {
-        return Err("Failed to send command to task pane.".to_string());
-    }
+    let task_id =
+        start_task(&pane_target, &command).map_err(|e| match kill_pane(&pane_target) {
+            Ok(()) => e,
+            Err(kill_error) => format!("{}\n{}", e, kill_error),
+        })?;
 
     println!("Task {} started.", task_id);
     println!(
@@ -983,6 +947,111 @@ fn cmd_launch(target: Option<String>, command: Vec<String>) -> Result<(), String
     );
 
     Ok(())
+}
+
+/// Name the new pane and send it the command. Returns the task ID.
+fn start_task(pane_target: &str, command: &[String]) -> Result<String, String> {
+    // Build a command that records the real exit status using a random marker.
+    // The command itself runs in a child `sh`, so `exit`, syntax errors, and
+    // other early termination cannot skip the completion record.
+    let marker_id = random_marker_id();
+    let cmd_str = build_task_command(command, &marker_id);
+
+    // Bind both identifiers to the pane before starting the command. The
+    // marker option lets `tb check` distinguish our completion record from
+    // arbitrary task output.
+    let status = Command::new("tmux")
+        .args([
+            "set-option",
+            "-p",
+            "-t",
+            pane_target,
+            "@tb_task_marker",
+            &marker_id,
+        ])
+        .status()
+        .map_err(|e| format!("Failed to identify task pane: {}", e))?;
+
+    if !status.success() {
+        return Err("Failed to identify task pane.".to_string());
+    }
+
+    let task_id = claim_task_id(pane_target)?;
+
+    // Send the command to the new pane
+    let status = Command::new("tmux")
+        .args(["send-keys", "-t", pane_target, &cmd_str, "Enter"])
+        .status()
+        .map_err(|e| format!("Failed to send command to task pane: {}", e))?;
+
+    if !status.success() {
+        return Err("Failed to send command to task pane.".to_string());
+    }
+
+    Ok(task_id)
+}
+
+/// Tag the pane with the first task ID that no pane in its window has.
+///
+/// tmux runs one client's command sequence without interleaving another's, so
+/// checking and tagging in one sequence keeps simultaneous launches apart.
+fn claim_task_id(pane_target: &str) -> Result<String, String> {
+    let mut sequence: Vec<String> = Vec::new();
+    for n in 1..=MAX_TASKS {
+        let named_or_taken =
+            format!("#{{||:#{{@tb_task}},#{{m:*1*,#{{P:#{{==:#{{@tb_task}},t{n}}}}}}}}}");
+        let claim = format!("set-option -p -t {pane_target} @tb_task t{n}");
+        sequence.extend(
+            [
+                "if-shell",
+                "-F",
+                "-t",
+                pane_target,
+                &named_or_taken,
+                "",
+                &claim,
+                ";",
+            ]
+            .map(str::to_string),
+        );
+    }
+
+    let output = Command::new("tmux")
+        .args(sequence)
+        .args(["display-message", "-p", "-t", pane_target, "#{@tb_task}"])
+        .output()
+        .map_err(|e| format!("Failed to name task pane: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Failed to name task pane: {}", stderr));
+    }
+
+    let task_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if task_id.is_empty() {
+        return Err(too_many_tasks());
+    }
+
+    Ok(task_id)
+}
+
+fn kill_pane(pane_target: &str) -> Result<(), String> {
+    let status = Command::new("tmux")
+        .args(["kill-pane", "-t", pane_target])
+        .status()
+        .map_err(|e| format!("Failed to close task pane: {}", e))?;
+
+    if !status.success() {
+        return Err(format!("Failed to close task pane {}.", pane_target));
+    }
+
+    Ok(())
+}
+
+fn too_many_tasks() -> String {
+    format!(
+        "Error: too many background tasks (max {MAX_TASKS}).\n\nClose a task with: tb done <task>"
+    )
 }
 
 fn build_task_command(command: &[String], marker_id: &str) -> String {
@@ -997,21 +1066,6 @@ fn build_task_command(command: &[String], marker_id: &str) -> String {
     // pane, then use POSIX `sh` for predictable status handling.
     let encoded_wrapper = encode_shell_bytes(&wrapper);
     format!("printf '%b' '{}' | sh", encoded_wrapper)
-}
-
-fn next_task_id(task_panes: &[(String, String)]) -> Result<String, String> {
-    let used_ids: HashSet<usize> = task_panes
-        .iter()
-        .filter_map(|(_, task_id)| task_id.strip_prefix('t')?.parse::<usize>().ok())
-        .collect();
-
-    (1..=6)
-        .find(|candidate| !used_ids.contains(candidate))
-        .map(|candidate| format!("t{}", candidate))
-        .ok_or_else(|| {
-            "Error: too many background tasks (max 6).\n\nClose a task with: tb done <task>"
-                .to_string()
-        })
 }
 
 fn cmd_check(
