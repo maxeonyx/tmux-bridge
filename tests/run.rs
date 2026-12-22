@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TestSession, tb_cmd};
+use common::{TestSession, tb_cmd, tmux, wait_for_pane_content};
 use predicates::prelude::*;
 use std::time::Duration;
 
@@ -793,5 +793,422 @@ mod run_output_truncation {
             .stdout(predicate::str::contains("10"))
             // Should NOT contain truncation message
             .stdout(predicate::str::contains("truncated").not());
+    }
+}
+
+mod run_with_a_person_at_the_terminal {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn a_person_can_answer_a_prompt() {
+        let session = TestSession::new();
+        let mut run = session.tb_command();
+        run.args(["run", "--target", session.target(), "--"])
+            .arg("printf 'Go %s? ' on; read answer; echo \"said $answer\"");
+
+        let output = thread::scope(|scope| {
+            let run = scope.spawn(move || run.output().expect("tb run should run"));
+            wait_for_pane_content(
+                &session.tmux_name(),
+                "the command's prompt",
+                Duration::from_secs(10),
+                |content| content.contains("Go on?"),
+            );
+            session.send_main_pane_command("maybe");
+            run.join().expect("tb run should finish")
+        });
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).ends_with("said maybe\n"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn half_typed_text_is_not_run_and_is_put_back() {
+        let session = TestSession::new();
+        session.enter_shell("bash");
+        session.tmux(&["send-keys", "-t", &session.tmux_name(), "echo HALF TYPED"]);
+        wait_for_pane_content(
+            &session.tmux_name(),
+            "half-typed text",
+            Duration::from_secs(10),
+            |content| content.contains("HALF TYPED"),
+        );
+
+        session
+            .tb_command()
+            .args(["run", "--target", session.target(), "--", "echo", "hi"])
+            .assert()
+            .success()
+            .stdout("hi\n");
+
+        let content = wait_for_pane_content(
+            &session.tmux_name(),
+            "half-typed text put back",
+            Duration::from_secs(10),
+            |content| content.trim_end().ends_with("echo HALF TYPED"),
+        );
+        assert!(
+            !content
+                .lines()
+                .any(|line| line.trim_start().starts_with("HALF TYPED")),
+            "the half-typed text was run:\n{content}"
+        );
+    }
+
+    #[test]
+    fn a_pane_in_copy_mode_is_left_as_it_is() {
+        let session = TestSession::new();
+        session.wait_for_shell_ready();
+        session.tmux(&["copy-mode", "-t", &session.tmux_name()]);
+
+        session
+            .tb_command()
+            .args(["run", "--target", session.target(), "--timeout", "2"])
+            .args(["--", "echo", "hi"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("copy mode"));
+
+        let mode = ["display-message", "-p", "-t", &session.tmux_name()];
+        assert_eq!(
+            session.tmux(&[&mode[..], &["#{pane_in_mode}"]].concat()),
+            "1"
+        );
+    }
+
+    #[test]
+    fn a_program_already_running_is_not_interrupted() {
+        let session = TestSession::new();
+        session.enter_shell("sh");
+        session.send_main_pane_command("sleep 5; echo program finished with $?");
+
+        session
+            .tb_command()
+            .args(["run", "--target", session.target(), "--timeout", "2"])
+            .args(["--", "echo", "hi"])
+            .assert()
+            .code(124)
+            .stderr(predicate::str::contains("has not started"));
+
+        wait_for_pane_content(
+            &session.tmux_name(),
+            "the program's own end",
+            Duration::from_secs(10),
+            |content| content.contains("program finished with 0"),
+        );
+    }
+
+    #[test]
+    fn another_pane_becoming_active_changes_nothing() {
+        let session = TestSession::new();
+        session.wait_for_shell_ready();
+        let other = session.tmux(&[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &session.tmux_name(),
+            "sleep 100",
+        ]);
+
+        // The command itself moves the user to the other pane
+        session
+            .tb_command()
+            .args(["run", "--target", session.target(), "--"])
+            .arg(format!("tmux select-pane -t {other}; sleep 1; echo hi"))
+            .assert()
+            .success()
+            .stdout("hi\n");
+        session.wait_for_pane_count(2);
+    }
+
+    #[test]
+    fn a_closed_pane_ends_the_wait() {
+        let session = TestSession::new();
+        session.enter_shell("bash");
+
+        session
+            .tb_command()
+            .args(["run", "--shell", "bash", "--target", session.target()])
+            .args(["--", "tmux kill-pane"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("pane closed"));
+    }
+
+    #[test]
+    fn a_dead_pane_is_refused() {
+        let session = TestSession::new();
+        session.tmux(&[
+            "set-option",
+            "-w",
+            "-t",
+            &session.tmux_name(),
+            "remain-on-exit",
+            "on",
+        ]);
+        session.tmux(&["respawn-pane", "-k", "-t", &session.tmux_name(), "true"]);
+        wait_for_pane_content(
+            &session.tmux_name(),
+            "the pane to be dead",
+            Duration::from_secs(10),
+            |content| content.contains("Pane is dead"),
+        );
+
+        session
+            .tb_command()
+            .args(["run", "--target", session.target(), "--timeout", "2"])
+            .args(["--", "echo", "hi"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("has exited"));
+    }
+}
+
+mod run_reports_what_happened {
+    use super::*;
+
+    fn run_script(session: &TestSession, script: &str) -> assert_cmd::assert::Assert {
+        session
+            .tb_command()
+            .args(["run", "--target", session.target(), "--"])
+            .arg(script)
+            .assert()
+    }
+
+    #[test]
+    fn exit_in_a_script_is_its_exit_status() {
+        run_script(&TestSession::new(), "echo leaving; exit 3; echo no")
+            .code(3)
+            .stdout("leaving\n");
+    }
+
+    #[test]
+    fn a_syntax_error_is_reported_at_once() {
+        run_script(&TestSession::new(), "echo 'unclosed")
+            .code(2)
+            .stdout(predicate::str::contains("nterminated").or(predicate::str::contains("EOF")));
+    }
+
+    #[test]
+    fn scripts_that_end_in_an_operator_finish() {
+        let session = TestSession::new();
+        run_script(&session, "echo one;").success().stdout("one\n");
+        run_script(&session, "sleep 1 &").success().stdout("");
+    }
+
+    #[test]
+    fn output_without_a_final_newline_is_exact() {
+        run_script(&TestSession::new(), "printf hello")
+            .success()
+            .stdout("hello");
+    }
+
+    #[test]
+    fn no_output_is_empty() {
+        run_script(&TestSession::new(), "true").success().stdout("");
+    }
+
+    #[test]
+    fn a_line_wider_than_the_pane_is_one_line() {
+        let line = "0123456789".repeat(50);
+        run_script(&TestSession::new(), &format!("echo {line}"))
+            .success()
+            .stdout(format!("{line}\n"));
+    }
+
+    #[test]
+    fn a_pane_narrower_than_the_markers_works() {
+        let session = TestSession::new();
+        session.enter_shell("sh");
+        session.tmux(&["resize-window", "-t", &session.tmux_name(), "-x", "15"]);
+        run_script(&session, "echo hi").success().stdout("hi\n");
+    }
+
+    #[test]
+    fn output_longer_than_the_scrollback_keeps_its_end() {
+        let limit = tmux()
+            .args(["set-option", "-g", "history-limit", "100"])
+            .status()
+            .expect("tmux should run");
+        assert!(limit.success());
+
+        run_script(&TestSession::new(), "seq 1 3000")
+            .success()
+            .stdout(predicate::str::ends_with("2999\n3000\n"))
+            .stderr(predicate::str::contains("start of this output is gone"));
+    }
+
+    #[test]
+    fn output_after_clearing_the_screen_is_kept() {
+        run_script(&TestSession::new(), "echo before; clear; echo after")
+            .success()
+            .stdout(predicate::str::ends_with("after\n"));
+    }
+
+    #[test]
+    fn progress_on_one_line_is_output() {
+        let session = TestSession::new();
+        session.wait_for_shell_ready();
+        session
+            .tb_command()
+            .args(["run", "--target", session.target(), "--timeout", "4", "--"])
+            .arg("for i in 1 2 3 4 5 6; do printf '\\r%d' $i; sleep 1; done; echo")
+            .assert()
+            .success()
+            .stdout("6\n");
+    }
+
+    #[test]
+    fn a_reader_that_stops_early_is_not_a_failure() {
+        let session = TestSession::new();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "\"$0\" run -t \"$1\" -- 'sleep 1; seq 1 90' | true"])
+            .arg(assert_cmd::cargo::cargo_bin("tb"))
+            .arg(session.tmux_name())
+            .env("TMUX_TMPDIR", common::tmux_dir())
+            .env_remove("TMUX");
+        let output = command.output().expect("sh should run");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    }
+}
+
+mod run_sends_the_command_unchanged {
+    use super::*;
+
+    const SCRIPT: &str =
+        "printf '%s\\n' \"it's\" 'a \"b\" \\n $HOME `x` !y é 日本' \"back\\\\slash\"
+cat <<END
+second $((1 + 1))
+END
+exit 4 # done";
+    const OUTPUT: &str = "it's\na \"b\" \\n $HOME `x` !y é 日本\nback\\slash\nsecond 2\n";
+
+    #[test]
+    fn a_script_is_the_same_in_every_shell() {
+        for shell in ["bash", "fish", "sh"] {
+            let session = TestSession::new();
+            session.enter_shell(shell);
+            session
+                .tb_command()
+                .args(["run", "--target", session.target(), "--"])
+                .arg(SCRIPT)
+                .assert()
+                .code(4)
+                .stdout(OUTPUT);
+        }
+    }
+
+    #[test]
+    fn a_direct_script_keeps_its_tabs_newlines_bangs_and_comments() {
+        for shell in ["bash", "fish", "sh"] {
+            let session = TestSession::new();
+            session.enter_shell(shell);
+            session
+                .tb_command()
+                .args(["run", "--shell", shell, "--target", session.target()])
+                .arg("--")
+                .arg("printf '%s\\n' \"a\tb!c\" | tr '\\t' T\necho second # comment")
+                .assert()
+                .success()
+                .stdout("aTb!c\nsecond\n");
+        }
+    }
+
+    #[test]
+    fn arguments_keep_their_backslashes_quotes_and_bangs() {
+        let arguments = [r"\\server\share", "it's `x`", "it's great!", r"it's \n"];
+        for shell in [None, Some("bash"), Some("fish")] {
+            let session = TestSession::new();
+            session.enter_shell(shell.unwrap_or("sh"));
+            let mut command = session.tb_command();
+            command.args(["run", "--target", session.target()]);
+            if let Some(shell) = shell {
+                command.args(["--shell", shell]);
+            }
+            command
+                .args(["--", "printf", "%s\\n"])
+                .args(arguments)
+                .assert()
+                .success()
+                .stdout(format!("{}\n", arguments.join("\n")));
+        }
+    }
+}
+
+mod run_in_the_named_pane {
+    use super::*;
+
+    fn new_session(name: &str) -> String {
+        let output = tmux()
+            .args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name])
+            .output()
+            .expect("tmux should run");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn assert_runs_in(target: &str, pane: &str) {
+        tb_cmd()
+            .args(["run", "-t", target, "--"])
+            .arg("echo $TMUX_PANE")
+            .assert()
+            .success()
+            .stdout(format!("{pane}\n"));
+    }
+
+    #[test]
+    fn a_session_whose_name_is_a_number() {
+        let numbered = new_session("0");
+        new_session("later");
+        assert_runs_in("0", &numbered);
+    }
+
+    #[test]
+    fn a_session_named_like_another_sessions_window() {
+        let named = new_session("work");
+        new_session("later");
+        let window = tmux()
+            .args(["new-window", "-t", "later:", "-n", "work"])
+            .status()
+            .expect("tmux should run");
+        assert!(window.success());
+        assert_runs_in("work", &named);
+    }
+
+    #[test]
+    fn a_pane_target_prints_only_the_output() {
+        let session = TestSession::new();
+        assert_runs_in(&session.pane_target(), "%0");
+    }
+
+    #[test]
+    fn a_window_that_does_not_exist_is_not_found() {
+        let session = TestSession::new();
+        tb_cmd()
+            .args(["launch", "-t", &format!("{}:99", session.tmux_name())])
+            .args(["--", "true"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("not found"));
+        session.wait_for_pane_count(1);
+    }
+
+    #[test]
+    fn a_locale_without_utf8_finds_sessions_and_tasks() {
+        new_session("café");
+        for args in [
+            &["launch", "-t", "café", "--", "true"][..],
+            &["done", "-t", "café", "t1"],
+        ] {
+            tb_cmd().env("LC_ALL", "C").args(args).assert().success();
+        }
     }
 }

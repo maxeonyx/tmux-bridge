@@ -313,3 +313,88 @@ mod launch_session_resolution {
             .success();
     }
 }
+
+mod launch_in_the_users_layout {
+    use super::*;
+
+    #[test]
+    fn launching_and_closing_keep_the_users_zoom() {
+        let session = TestSession::new();
+        let name = session.tmux_name();
+        session.tmux(&["split-window", "-d", "-t", &name]);
+        session.tmux(&["resize-pane", "-Z", "-t", &name]);
+        let zoomed = [
+            "display-message",
+            "-p",
+            "-t",
+            &name,
+            "#{window_zoomed_flag}",
+        ];
+
+        let task_id = session.launch_task(&["true"]);
+        assert_eq!(session.tmux(&zoomed), "1", "after tb launch");
+
+        session
+            .tb_command()
+            .args(["done", "--target", session.target(), &task_id])
+            .assert()
+            .success();
+        assert_eq!(session.tmux(&zoomed), "1", "after tb done");
+    }
+
+    #[test]
+    fn synchronised_panes_do_not_all_run_the_task() {
+        let session = TestSession::new();
+        let name = session.tmux_name();
+        session.wait_for_shell_ready();
+        session.tmux(&["set-option", "-w", "-t", &name, "synchronize-panes", "on"]);
+
+        let task_id = session.launch_task(&["echo", "ONCE"]);
+        session.wait_for_check_output(&task_id, |stdout| stdout.contains("finished"));
+
+        let main = session.check_main_output();
+        assert!(
+            !String::from_utf8_lossy(&main.stdout).contains("ONCE"),
+            "{main:?}"
+        );
+    }
+}
+
+mod launch_sends_the_command_unchanged {
+    use super::*;
+
+    #[test]
+    fn a_long_command_arrives_whole() {
+        let session = TestSession::new();
+        let text = "0123456789".repeat(40);
+        let task_id = session.launch_task(&["sh", "-c", &format!("echo {text} | wc -c")]);
+
+        session.wait_for_check_output(&task_id, |stdout| {
+            stdout.contains("401") && stdout.contains("finished with exit code 0")
+        });
+    }
+
+    #[test]
+    fn a_person_can_answer_a_tasks_prompt() {
+        let session = TestSession::new();
+        let task_id =
+            session.launch_task(&["printf 'Go %s? ' on; read answer; echo \"said $answer\""]);
+        session.wait_for_check_output(&task_id, |stdout| {
+            stdout.contains("Go on?") || stdout.contains("finished")
+        });
+
+        let pane = session.tmux(&[
+            "list-panes",
+            "-t",
+            &session.tmux_name(),
+            "-f",
+            "#{@tb_task}",
+            "-F",
+            "#{pane_id}",
+        ]);
+        session.tmux(&["send-keys", "-t", &pane, "maybe", "Enter"]);
+
+        let stdout = session.wait_for_check_output(&task_id, |stdout| stdout.contains("finished"));
+        assert!(stdout.contains("said maybe"), "{stdout}");
+    }
+}

@@ -445,3 +445,116 @@ mod start {
         panic!("Could not extract session ID from output: {}", content);
     }
 }
+
+mod start_names {
+    use super::*;
+
+    /// The target in the instruction that `tb start` prints.
+    fn told_target(content: &str) -> &str {
+        content
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("Tell your agent: tb run --target ")
+            })
+            .and_then(|rest| rest.strip_suffix(" -- <command>"))
+            .unwrap_or_else(|| panic!("no instruction in:\n{content}"))
+    }
+
+    fn start(prefix: &str, id: &str) -> String {
+        run_tb_start_in_tmux_with_env(&["--session", id], &[("TB_SESSION_PREFIX", prefix)]).1
+    }
+
+    #[test]
+    fn a_name_that_begins_another_name_is_free() {
+        let prefix = unique_test_prefix();
+        start(&prefix, "abc");
+        let content = start(&prefix, "ab");
+        assert_eq!(told_target(&content), "ab");
+    }
+
+    #[test]
+    fn the_printed_target_reaches_a_session_with_a_dot_in_its_name() {
+        let prefix = unique_test_prefix();
+        let runner = RunnerSession::new();
+        runner.send_keys(&format!(
+            "TB_SESSION_PREFIX={prefix} {} start --session v1.2",
+            assert_cmd::cargo::cargo_bin("tb").display()
+        ));
+        let content = runner.wait_for_start_output();
+
+        tb_cmd()
+            .env("TB_SESSION_PREFIX", &prefix)
+            .args(["run", "--target", told_target(&content), "--", "echo", "hi"])
+            .assert()
+            .success()
+            .stdout("hi\n");
+    }
+
+    #[test]
+    fn the_printed_target_is_not_another_session_of_the_users() {
+        let prefix = unique_test_prefix();
+        let own = tmux()
+            .args(["new-session", "-d", "-s", "mine"])
+            .status()
+            .expect("tmux should run");
+        assert!(own.success());
+
+        let content = start(&prefix, "mine");
+        assert_eq!(told_target(&content), format!("{prefix}mine"));
+    }
+
+    #[test]
+    fn a_target_with_a_space_is_printed_quoted() {
+        let content = start(&unique_test_prefix(), "'my proj'");
+        assert_eq!(told_target(&content), "\"my proj\"");
+    }
+
+    #[test]
+    fn starting_inside_tmux_shows_the_new_session() {
+        let prefix = unique_test_prefix();
+        let runner = RunnerSession::new();
+        // The user's terminal
+        let mut terminal = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import pty, sys; pty.spawn(['tmux', 'attach-session', '-t', sys.argv[1]])",
+                &runner.name,
+            ])
+            .env_remove("TMUX")
+            .env("TMUX_TMPDIR", common::tmux_dir())
+            .env("TERM", "xterm")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("python3 should run");
+
+        let clients = || {
+            let output = tmux()
+                .args(["list-clients", "-F", "#{session_name}"])
+                .output()
+                .expect("tmux should run");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let wait_for_client_in = |session: &str| {
+            common::wait_until(
+                &format!("the user's terminal to show {session}"),
+                Duration::from_secs(10),
+                Duration::from_millis(100),
+                || match clients() {
+                    shown if shown == session => common::WaitStatus::ready((), shown),
+                    shown => common::WaitStatus::pending(shown),
+                },
+            )
+        };
+        wait_for_client_in(&runner.name);
+        runner.send_keys(&format!(
+            "TB_SESSION_PREFIX={prefix} {} start --session inner",
+            assert_cmd::cargo::cargo_bin("tb").display()
+        ));
+        wait_for_client_in(&format!("{prefix}inner"));
+
+        let _ = terminal.kill();
+        let _ = terminal.wait();
+    }
+}

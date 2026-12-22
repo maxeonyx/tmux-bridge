@@ -509,6 +509,15 @@ impl TestSession {
         }
     }
 
+    /// Run tmux on this process's server, and return what it prints.
+    pub fn tmux(&self, args: &[&str]) -> String {
+        let output = run_tmux_output(args, "run tmux");
+        assert!(output.status.success(), "tmux {args:?} failed: {output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_string()
+    }
+
     /// Run `tb check` without a task ID and return the output.
     pub fn check_main_output(&self) -> std::process::Output {
         self.check_output(None)
