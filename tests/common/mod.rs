@@ -1,12 +1,16 @@
 //! Shared test utilities for E2E tests.
 //!
-//! Each test gets its own tmux prefix and session names so parallel test runs do
-//! not interfere with each other.
+//! Each test process has a tmux server of its own, which ends when the process
+//! does. `cargo ratchet` runs every test in its own process.
 
 use assert_cmd::Command;
 use rand::Rng;
-use std::process::Command as StdCommand;
+use std::ffi::OsStr;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,10 +74,66 @@ where
     }
 }
 
+// This process's tmux server.
+
+struct TmuxServer {
+    dir: PathBuf,
+    _reaper: Child,
+}
+
+static TMUX_SERVER: LazyLock<TmuxServer> = LazyLock::new(|| {
+    let dir = tempfile::Builder::new()
+        .prefix("tbtest-")
+        .tempdir()
+        .expect("tmux socket directory should be created")
+        .keep();
+    // Its stdin closes when this process ends, however that happens. Its own
+    // process group keeps it alive when the whole test run is killed.
+    let reaper = with_tmux_dir("sh", &dir)
+        .args(["-c", "read -r _; tmux kill-server; rm -rf \"$TMUX_TMPDIR\""])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("tmux server reaper should start");
+    let started = with_tmux_dir("tmux", &dir)
+        .args(["start-server", ";", "set-option", "-s", "exit-empty", "off"])
+        .current_dir(&dir)
+        .status()
+        .expect("tmux should run");
+    assert!(started.success(), "tmux server should start");
+
+    TmuxServer {
+        dir,
+        _reaper: reaper,
+    }
+});
+
+/// A command that sees the tmux server in `dir`, and none of tb's variables.
+fn with_tmux_dir(program: impl AsRef<OsStr>, dir: &Path) -> StdCommand {
+    let mut command = StdCommand::new(program);
+    command
+        .env("TMUX_TMPDIR", dir)
+        .env_remove("TMUX")
+        .env_remove("TB_TEST_MODE")
+        .env_remove("TB_SESSION_PREFIX");
+    command
+}
+
+/// The `TMUX_TMPDIR` that selects this process's tmux server.
+pub fn tmux_dir() -> &'static Path {
+    &TMUX_SERVER.dir
+}
+
+pub fn tmux() -> StdCommand {
+    with_tmux_dir("tmux", tmux_dir())
+}
+
 // Low-level tmux helpers.
 
 fn run_tmux_output(args: &[&str], description: &str) -> Output {
-    StdCommand::new("tmux")
+    tmux()
         .args(args)
         .output()
         .unwrap_or_else(|error| panic!("Failed to {}: {}", description, error))
@@ -160,7 +220,7 @@ fn pane_snapshot(session_name: &str) -> String {
 }
 
 fn has_tmux_session(session_name: &str) -> bool {
-    StdCommand::new("tmux")
+    tmux()
         .args(["has-session", "-t", session_name])
         .status()
         .map(|status| status.success())
@@ -231,7 +291,10 @@ fn unique_session_id() -> String {
 
 /// Create a tb command configured for isolated test mode.
 pub fn tb_cmd() -> Command {
-    let mut cmd = Command::cargo_bin("tb").unwrap();
+    let mut cmd = Command::from_std(with_tmux_dir(
+        assert_cmd::cargo::cargo_bin("tb"),
+        tmux_dir(),
+    ));
     cmd.env("TB_TEST_MODE", "1");
     cmd
 }
@@ -253,7 +316,7 @@ impl TestSession {
         let id = unique_session_id();
         let tmux_name = format!("{}{}", prefix, id);
 
-        let mut command_builder = StdCommand::new("tmux");
+        let mut command_builder = tmux();
         command_builder.args([
             "new-session",
             "-d",
@@ -294,7 +357,7 @@ impl TestSession {
     }
 
     pub fn pane_target(&self) -> String {
-        let output = StdCommand::new("tmux")
+        let output = tmux()
             .args([
                 "display-message",
                 "-p",
@@ -404,10 +467,8 @@ impl TestSession {
 
     /// Launch a task and return its task ID.
     pub fn launch_task(&self, command: &[&str]) -> String {
-        let output = Command::cargo_bin("tb")
-            .unwrap()
-            .env("TB_TEST_MODE", "1")
-            .env("TB_SESSION_PREFIX", &self.prefix)
+        let output = self
+            .tb_command()
             .args(["launch", "--target", &self.id, "--"])
             .args(command)
             .output()
@@ -428,15 +489,14 @@ impl TestSession {
 
     /// Run a tb command with this session.
     pub fn tb_command(&self) -> Command {
-        let mut cmd = Command::cargo_bin("tb").unwrap();
-        cmd.env("TB_TEST_MODE", "1")
-            .env("TB_SESSION_PREFIX", &self.prefix);
+        let mut cmd = tb_cmd();
+        cmd.env("TB_SESSION_PREFIX", &self.prefix);
         cmd
     }
 
     /// Send a command to the main pane in this session.
     pub fn send_main_pane_command(&self, command: &str) {
-        let status = StdCommand::new("tmux")
+        let status = tmux()
             .args(["send-keys", "-t", &self.tmux_name(), command, "Enter"])
             .status()
             .expect("Failed to send command to main pane");
@@ -455,12 +515,8 @@ impl TestSession {
     }
 
     fn check_output(&self, task_id: Option<&str>) -> std::process::Output {
-        let mut command = Command::cargo_bin("tb").unwrap();
-        command
-            .env("TB_TEST_MODE", "1")
-            .env("TB_SESSION_PREFIX", &self.prefix)
-            .arg("check")
-            .args(["--target", &self.id]);
+        let mut command = self.tb_command();
+        command.arg("check").args(["--target", &self.id]);
 
         if let Some(task_id) = task_id {
             command.arg(task_id);
@@ -553,7 +609,7 @@ impl TestSession {
 
 impl Drop for TestSession {
     fn drop(&mut self) {
-        let _ = StdCommand::new("tmux")
+        let _ = tmux()
             .args(["kill-session", "-t", &self.tmux_name()])
             .output();
     }
@@ -581,14 +637,14 @@ pub fn session_exists(session_id: &str) -> bool {
 
 /// Cleanup a specific session (tries both prefixes).
 pub fn cleanup_session(session_id: &str) {
-    let _ = StdCommand::new("tmux")
+    let _ = tmux()
         .args([
             "kill-session",
             "-t",
             &format!("{}{}", TEST_SESSION_PREFIX, session_id),
         ])
         .output();
-    let _ = StdCommand::new("tmux")
+    let _ = tmux()
         .args(["kill-session", "-t", &format!("tb-{}", session_id)])
         .output();
 }

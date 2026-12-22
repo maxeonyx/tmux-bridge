@@ -6,10 +6,10 @@
 
 mod common;
 
-use assert_cmd::Command;
-use common::{cleanup_session, session_exists, wait_for_pane_content, wait_for_session_exists};
+use common::{
+    cleanup_session, session_exists, tb_cmd, tmux, wait_for_pane_content, wait_for_session_exists,
+};
 use predicates::prelude::*;
-use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ fn extract_session_id(content: &str) -> Option<String> {
 }
 
 fn session_exists_with_prefix(prefix: &str, session_id: &str) -> bool {
-    StdCommand::new("tmux")
+    tmux()
         .args(["has-session", "-t", &format!("{}{}", prefix, session_id)])
         .status()
         .map(|s| s.success())
@@ -48,7 +48,7 @@ fn session_exists_with_prefix(prefix: &str, session_id: &str) -> bool {
 }
 
 fn cleanup_session_with_prefix(prefix: &str, session_id: &str) {
-    let _ = StdCommand::new("tmux")
+    let _ = tmux()
         .args(["kill-session", "-t", &format!("{}{}", prefix, session_id)])
         .output();
 }
@@ -75,7 +75,7 @@ struct RunnerSession {
 impl RunnerSession {
     fn new() -> Self {
         let name = unique_runner_session_name();
-        let status = StdCommand::new("tmux")
+        let status = tmux()
             .args(["new-session", "-d", "-s", &name])
             .status()
             .expect("Failed to create test tmux session");
@@ -86,7 +86,7 @@ impl RunnerSession {
     }
 
     fn send_keys(&self, command: &str) {
-        let status = StdCommand::new("tmux")
+        let status = tmux()
             .args(["send-keys", "-t", &self.name, command, "Enter"])
             .status()
             .expect("Failed to send keys to tmux");
@@ -110,9 +110,7 @@ impl RunnerSession {
 
 impl Drop for RunnerSession {
     fn drop(&mut self) {
-        let _ = StdCommand::new("tmux")
-            .args(["kill-session", "-t", &self.name])
-            .output();
+        let _ = tmux().args(["kill-session", "-t", &self.name]).output();
     }
 }
 
@@ -120,13 +118,8 @@ impl Drop for RunnerSession {
 fn run_tb_start_in_tmux_with_env(args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
     let runner = RunnerSession::new();
 
-    // The runner session's shell inherits the tmux *server's* environment, and
-    // the server is started by whichever process first talked to tmux — in a
-    // test run, another test's `tb`, carrying its TB_TEST_MODE and its own
-    // TB_SESSION_PREFIX. Clear both so this call runs with exactly the
-    // environment the test asked for, whoever started the server.
     let tb_path = assert_cmd::cargo::cargo_bin("tb");
-    let mut tb_cmd = String::from("env -u TB_TEST_MODE -u TB_SESSION_PREFIX");
+    let mut tb_cmd = String::from("env");
     for (key, value) in env {
         tb_cmd.push_str(&format!(" {}={}", key, value));
     }
@@ -148,7 +141,7 @@ fn run_tb_start_in_tmux_with_env(args: &[&str], env: &[(&str, &str)]) -> (bool, 
     }
 
     // Check if the tb-test-runner session still exists (it might have been replaced)
-    let success = StdCommand::new("tmux")
+    let success = tmux()
         .args(["has-session", "-t", &runner.name])
         .status()
         .map(|s| s.success())
@@ -326,9 +319,7 @@ mod start {
 
         // Try to start second session with same ID - should fail
         // Run directly (no TTY) since we want to check the error
-        let output = Command::cargo_bin("tb")
-            .unwrap()
-            .env("TB_TEST_MODE", "1")
+        let output = tb_cmd()
             .env("TB_SESSION_PREFIX", &prefix)
             .args(["start", "--session", &explicit_id])
             .output()
@@ -360,8 +351,7 @@ mod start {
         // When run without a TTY (like by an agent), it should fail with
         // a helpful error message.
 
-        let output = Command::cargo_bin("tb")
-            .unwrap()
+        let output = tb_cmd()
             .args(["start", "--session", "attach-test"])
             .output()
             .unwrap();
@@ -401,13 +391,13 @@ mod start {
                 let session_id = &rest[..end];
 
                 // The tmux session should be named "tbtest-{id}" not "tb-{id}"
-                let tbtest_exists = StdCommand::new("tmux")
+                let tbtest_exists = tmux()
                     .args(["has-session", "-t", &format!("tbtest-{}", session_id)])
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false);
 
-                let tb_exists = StdCommand::new("tmux")
+                let tb_exists = tmux()
                     .args(["has-session", "-t", &format!("tb-{}", session_id)])
                     .status()
                     .map(|s| s.success())
@@ -417,7 +407,7 @@ mod start {
                 assert!(!tb_exists, "Session should NOT exist with tb- prefix");
 
                 // Cleanup
-                let _ = StdCommand::new("tmux")
+                let _ = tmux()
                     .args(["kill-session", "-t", &format!("tbtest-{}", session_id)])
                     .output();
                 return;
@@ -440,7 +430,7 @@ mod start {
                 let session_id = &rest[..end];
 
                 // The tmux session should be named "tb-{id}"
-                let tb_exists = StdCommand::new("tmux")
+                let tb_exists = tmux()
                     .args(["has-session", "-t", &format!("tb-{}", session_id)])
                     .status()
                     .map(|s| s.success())

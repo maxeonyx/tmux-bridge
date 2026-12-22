@@ -1,5 +1,7 @@
+mod common;
+
 use assert_cmd::cargo::cargo_bin;
-use help_test::HelpTest;
+use help_test::{Fixture, HelpTest};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,6 +49,7 @@ fn help_examples() {
         .page(&["run"], |fixture| {
             let prefix = unique_prefix("run");
             fixture.env("TB_SESSION_PREFIX", prefix.clone());
+            use_test_tmux_server(fixture);
             fixture.command(
                 "tmux",
                 &[
@@ -64,6 +67,7 @@ fn help_examples() {
         .page(&["launch"], |fixture| {
             let prefix = unique_prefix("launch");
             fixture.env("TB_SESSION_PREFIX", prefix.clone());
+            use_test_tmux_server(fixture);
             fixture.env(
                 "PATH",
                 format!(
@@ -243,6 +247,12 @@ fn tmux_is_available() -> bool {
         .arg("-V")
         .output()
         .is_ok_and(|output| output.status.success())
+}
+
+fn use_test_tmux_server(fixture: &mut Fixture) {
+    fixture.env("TMUX_TMPDIR", common::tmux_dir().to_string_lossy());
+    // tmux ignores an empty TMUX; a fixture cannot unset it.
+    fixture.env("TMUX", "");
 }
 
 fn unique_prefix(label: &str) -> String {

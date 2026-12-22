@@ -60,16 +60,16 @@ The only reliable signal is **pane content** — what the human sees. tmux's loc
 # Build
 cargo build
 
-# Run tests (96 tests defining behavior)
+# Run tests (they define the behavior)
 cargo ratchet
 
 # Run specific test file
-cargo test --test start
-cargo test --test info
-cargo test --test run
-cargo test --test launch
-cargo test --test check
-cargo test --test done
+cargo nextest run --test start
+cargo nextest run --test info
+cargo nextest run --test run
+cargo nextest run --test launch
+cargo nextest run --test check
+cargo nextest run --test done
 
 # Run with release optimizations
 cargo build --release
@@ -91,19 +91,7 @@ Tests are real E2E tests using real tmux sessions. The key principle: **never us
 
 When adding new tests: use these helpers instead of `thread::sleep`. If a new wait pattern is needed, add it to `tests/common/mod.rs`.
 
-Tests that drive `tb` from inside a tmux pane must set the environment they need explicitly, with `env -u`, because a pane's shell inherits the tmux **server's** environment and the server belongs to whichever process first talked to tmux. In a test run that is another test's `tb`, carrying its `TB_TEST_MODE` and its own `TB_SESSION_PREFIX`. On a developer machine the server is usually older than the run and carries neither, which is how two `tb start` prefix tests passed locally for weeks while failing in CI.
-
-### TODO: test runs leak tmux sessions on crash/interrupt
-
-tb test runs leak tmux sessions (prefix `tb-help-*` and other `tb-*` test prefixes) whenever a test crashes, times out, or an agent interrupts the run. The harness cleans up on the happy path but not when a run is killed mid-flight, so leaked sessions pile up and confuse later runs. This is a recurring, real annoyance (e.g. left six `tb-help-run-*` / `tb-help-launch-*` sessions alive after one interrupted ratchet run).
-
-**TODO — make cleanup crash-proof:** the test harness should reap any session matching its scoped prefix even after an aborted/panicking run (e.g. a pre-run sweep of stale test-prefixed sessions, and/or a more robust drop/`atexit`-style guard). Until that's fixed, manually sweep after ANY `cargo ratchet` / `cargo nextest` run:
-
-```bash
-tmux ls 2>/dev/null | grep -oE '^(tbtest-|tb-help-|tb-test-runner-)[^:]*' | while read s; do tmux kill-session -t "$s"; done
-```
-
-Match only the test prefixes. Real sessions are named `tb-<id>`, so a sweep of `^tb-` also kills the user's live sessions, including the one an agent may be running in. Verify with `tmux ls` that no test-prefixed sessions remain.
+Each test process gets a tmux server of its own from `tests/common/mod.rs`, and a small `sh` process stops that server when the test process ends, even if it is killed. So reach tmux only through the helpers there (`tmux()`, `tb_cmd()`, `TestSession`): a plain `Command::new("tmux")` talks to the user's server. `cargo ratchet` and `cargo nextest` run each test in its own process; under `cargo test`, the tests in one file share a server.
 
 ## Releasing
 

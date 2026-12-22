@@ -4,9 +4,8 @@
 
 mod common;
 
-use common::{TestSession, tb_cmd};
+use common::{TestSession, tb_cmd, tmux};
 use predicates::prelude::*;
-use std::process::Command as StdCommand;
 
 mod launch_basic {
     use super::*;
@@ -95,7 +94,7 @@ mod launch_basic {
     fn ignores_untagged_panes_when_assigning_task_ids() {
         let session = TestSession::new();
 
-        let split = StdCommand::new("tmux")
+        let split = tmux()
             .args(["split-window", "-t", &session.tmux_name(), "-d", "-l", "5"])
             .output()
             .expect("Failed to create extra untagged pane");
@@ -157,7 +156,7 @@ mod launch_pane_splitting {
         let session = TestSession::new();
 
         for index in 1..=6 {
-            let split = StdCommand::new("tmux")
+            let split = tmux()
                 .args([
                     "split-window",
                     "-t",
@@ -174,7 +173,7 @@ mod launch_pane_splitting {
             assert!(split.status.success(), "Failed to create tagged task pane");
 
             let pane_id = String::from_utf8_lossy(&split.stdout).trim().to_string();
-            let set_tag = StdCommand::new("tmux")
+            let set_tag = tmux()
                 .args([
                     "set-option",
                     "-p",

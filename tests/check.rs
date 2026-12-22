@@ -4,9 +4,8 @@
 
 mod common;
 
-use common::{TestSession, tb_cmd};
+use common::{TestSession, tb_cmd, tmux};
 use predicates::prelude::*;
-use std::process::Command as StdCommand;
 
 mod check_output {
     use super::*;
@@ -161,7 +160,7 @@ mod check_main_output {
     fn captures_exact_target_pane_without_task_id() {
         let session = TestSession::new();
 
-        let split = StdCommand::new("tmux")
+        let split = tmux()
             .args([
                 "split-window",
                 "-t",
@@ -183,7 +182,7 @@ mod check_main_output {
 
         session.send_main_pane_command("echo original pane marker");
 
-        let send_split = StdCommand::new("tmux")
+        let send_split = tmux()
             .args([
                 "send-keys",
                 "-t",
