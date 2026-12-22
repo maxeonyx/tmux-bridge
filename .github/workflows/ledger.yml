@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: maxeonyx/tdd-ratchet-rs
-          ref: v1.1.6
+          ref: v1.1.8
           path: trusted-ratchet-source
           persist-credentials: false
 
@@ -42,16 +42,51 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         working-directory: pull-request
         run: |
+          reject() {
+            echo "::error::Commit $commit $1 Only this workflow may change .test-status.json. $2"
+            exit 1
+          }
+          ledger_at() {
+            git show "$1:.test-status.json" 2>/dev/null || echo '{}'
+          }
+
           git fetch --no-tags origin "$BASE_SHA"
-          while read -r commit; do
-            changed=$(git diff-tree --no-commit-id --name-only -r "$commit")
-            if grep -qx '.test-status.json' <<<"$changed"; then
-              test "$changed" = '.test-status.json'
-              test "$(gh api "repos/$REPOSITORY/commits/$commit" --jq '.commit.verification.verified')" = true
-              test "$(gh api "repos/$REPOSITORY/commits/$commit" --jq '.author.login')" = 'github-actions[bot]'
-              test "$(gh api "repos/$REPOSITORY/commits/$commit" --jq '.committer.login')" = 'web-flow'
+          commits=$(git rev-list --parents "$BASE_SHA..$HEAD_SHA")
+          while read -r commit parents; do
+            if [[ "$parents" == *' '* ]]; then
+              # diff-tree prints nothing for a merge, so compare the ledgers: the
+              # merge may take each test's state from a parent, and may drop a test
+              # only if one parent had already dropped it since the merge base.
+              # shellcheck disable=SC2086
+              merge_base=$(git merge-base --octopus $parents || echo none)
+              ledger_at "$commit" | jq -e \
+                --slurpfile parents <(for parent in $parents; do ledger_at "$parent"; done) \
+                --slurpfile base <(ledger_at "$merge_base") '
+                (.tests // {}) as $merged
+                | ($parents | map(.tests // {})) as $sides
+                | ($base[0].tests // {}) as $before
+                | all($merged | to_entries[];
+                    . as $entry | any($sides[]; .[$entry.key] == $entry.value))
+                and all($sides[] | keys[];
+                    . as $test
+                    | ($merged | has($test))
+                    or (($before | has($test)) and any($sides[]; has($test) | not)))
+              ' >/dev/null || reject 'is a merge that edits the ledger.' 'Redo the merge, and keep the entries of both sides.'
+              continue
             fi
-          done < <(git rev-list "$BASE_SHA..$HEAD_SHA")
+
+            changed=$(git diff-tree --root --no-commit-id --name-only -r "$commit")
+            if grep -qx '.test-status.json' <<<"$changed"; then
+              { test "$changed" = '.test-status.json' &&
+                test "$(gh api "repos/$REPOSITORY/commits/$commit" --jq '.commit.verification.verified')" = true &&
+                test "$(gh api "repos/$REPOSITORY/commits/$commit" --jq '.author.login')" = 'github-actions[bot]' &&
+                test "$(gh api "repos/$REPOSITORY/commits/$commit" --jq '.committer.login')" = 'web-flow'
+              } || reject 'edits the ledger.' 'Rebase to take that change out, and push.'
+            fi
+          done <<<"$commits"
+
+      - name: Install tmux and fish
+        run: sudo apt-get update && sudo apt-get install -y tmux fish
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -135,6 +170,7 @@ jobs:
             and (($renames | type) == "object")
             and (($removals | type) == "array")
             and (($next.renames // {}) == $renames)
+            and (($next.checks // {}) == ($old.checks // {}))
             and all($old.tests | to_entries[];
               . as $entry
               | if (($next.tests | has($entry.key)) and
@@ -159,7 +195,7 @@ jobs:
                 then ($renames[$entry.key]) as $old_name
                   | ($old.tests | has($old_name))
                   and transition_ok($old.tests[$old_name]; $entry.value)
-                elif $entry.value == "pending" or ($entry.key | endswith("tdd_ratchet_gatekeeper"))
+                elif $entry.value == "pending" or ($entry.key | test("(^|[$:])tdd_ratchet_gatekeeper$"))
                 then true
                 else error("new tests must enter pending")
                 end)
@@ -183,5 +219,7 @@ jobs:
             tree: $tree,
             parents: [$head_sha]
           }' | gh api -X POST "repos/$REPOSITORY/git/commits" --input - --jq .sha)
+          # Unescaped, a branch called `main#1` would name the ref of `main`.
+          HEAD_REF=$(jq -rn --arg ref "$HEAD_REF" '$ref | split("/") | map(@uri) | join("/")')
           gh api -X PATCH "repos/$REPOSITORY/git/refs/heads/$HEAD_REF" \
             -f sha="$commit_sha" -F force=false >/dev/null
