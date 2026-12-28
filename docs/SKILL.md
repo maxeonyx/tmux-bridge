@@ -40,9 +40,10 @@ Simple names try a literal tmux session first, then fall back to `tb-{name}`. Ta
 
 ## Inspect the target pane first
 
-Run `tb info` before your first interaction with any target pane:
+Run `tb info` before your first `tb run` in a pane. It types a probe command there and presses Enter, so look first, and only use it at a shell prompt:
 
 ```bash
+tb check -t <target>   # Looks without typing
 tb info -t <target>
 # Shell assessment: fish (confident)
 # Shell assessment: bash (confident)
@@ -106,7 +107,7 @@ tb done -t <target> t1                  # Close pane
 
 ## Checking a pane
 
-`tb check -t <target>` without a task ID captures the targeted pane's visible output — useful for seeing what the human sees after an interactive prompt, auth flow, or manual command.
+`tb check -t <target>` without a task ID captures the targeted pane, scrollback included — useful for seeing what the human sees after an interactive prompt, auth flow, or manual command.
 
 ```bash
 tb check -t <target>              # Capture targeted pane
