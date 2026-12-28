@@ -89,11 +89,11 @@ enum Commands {
     /// Run a command synchronously and wait for output (agent uses this)
     #[command(after_help = RUN_AFTER_HELP)]
     Run {
-        /// Tmux target (session, session:window.pane, or %pane)
+        /// Tmux target, required (session, session:window.pane, or %pane)
         #[arg(short, long)]
         target: Option<String>,
 
-        /// Shell syntax of the target pane (detect with `tb info`)
+        /// Run in the pane's own shell (`tb info` identifies it), so `cd` and variables persist but `exit` closes it; without this, the command runs in a separate `sh`
         #[arg(long, value_enum)]
         shell: Option<RunShell>,
 
@@ -101,11 +101,11 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// No-output timeout in seconds
+        /// Interrupt the command (exit 124) after this many seconds without output; raise it for prompts and quiet commands
         #[arg(long, default_value = "10")]
         timeout: u64,
 
-        /// Overall timeout in seconds
+        /// Interrupt the command (exit 124) after this many seconds in total, however long --timeout is
         #[arg(long, default_value = "120")]
         max_time: u64,
 
@@ -122,9 +122,9 @@ enum Commands {
         command: Vec<String>,
     },
 
-    /// Inspect the target pane and report shell confidence
+    /// Identify the pane's shell by typing a probe command into it; use only at a shell prompt (`tb check` looks without typing)
     Info {
-        /// Tmux target (session, session:window.pane, or %pane)
+        /// Tmux target, required (session, session:window.pane, or %pane)
         #[arg(short, long)]
         target: Option<String>,
     },
@@ -132,7 +132,7 @@ enum Commands {
     /// Launch a background task in a split pane (agent uses this)
     #[command(after_help = LAUNCH_AFTER_HELP)]
     Launch {
-        /// Tmux target (session, session:window.pane, or %pane)
+        /// Tmux target, required (session, session:window.pane, or %pane)
         #[arg(short, long)]
         target: Option<String>,
 
@@ -146,7 +146,7 @@ enum Commands {
         /// Optional task ID (e.g., t1); omit to capture the main pane
         task: Option<String>,
 
-        /// Tmux target (session, session:window.pane, or %pane)
+        /// Tmux target, required (session, session:window.pane, or %pane)
         #[arg(short, long)]
         target: Option<String>,
 
@@ -164,7 +164,7 @@ enum Commands {
         /// The task ID (e.g., t1, t2)
         task: String,
 
-        /// Tmux target (session, session:window.pane, or %pane)
+        /// Tmux target, required (session, session:window.pane, or %pane)
         #[arg(short, long)]
         target: Option<String>,
     },

@@ -156,32 +156,6 @@
       transition: opacity 0.15s;
     }
     .copy-btn:hover { opacity: 1; }
-    .skill-block {
-      background: var(--code-bg);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1rem 1.25rem;
-      font-family: "JetBrains Mono", "SF Mono", "Fira Code", "Consolas", monospace;
-      font-size: 0.8rem;
-      margin-bottom: 1.5rem;
-      overflow-x: auto;
-      white-space: pre;
-      line-height: 1.5;
-      scrollbar-width: thin;
-      scrollbar-color: color-mix(in srgb, var(--accent) 45%, var(--border)) transparent;
-    }
-    .skill-block::-webkit-scrollbar { height: 8px; }
-    .skill-block::-webkit-scrollbar-track { background: transparent; }
-    .skill-block::-webkit-scrollbar-thumb {
-      background: color-mix(in srgb, var(--accent) 45%, var(--border));
-      border-radius: 999px;
-      border: 2px solid transparent;
-      background-clip: padding-box;
-    }
-    .skill-block .key { color: var(--key); font-weight: 600; }
-    .skill-block .str { color: var(--str); }
-    .skill-block .comment { color: var(--comment); }
-    .skill-block .cmd { color: var(--cmd); }
     .note {
       color: var(--muted);
       font-size: 0.9rem;
@@ -223,15 +197,15 @@
         <p>Human starts a session, gets a session ID to share with the agent.</p>
       </div>
       <div class="command">
-        <code>tb run -- cargo build</code>
+        <code>tb run -t a7x -- cargo build</code>
         <p>Agent runs a command synchronously, waits for output.</p>
       </div>
       <div class="command">
-        <code>tb launch -- npm run dev</code>
+        <code>tb launch -t a7x -- npm run dev</code>
         <p>Agent starts a background task in a split pane.</p>
       </div>
       <div class="command">
-        <code>tb check t1</code>
+        <code>tb check -t a7x t1</code>
         <p>Agent checks status and output of a background task.</p>
       </div>
     </div>
@@ -242,33 +216,11 @@
 <span class="cmd">chmod</span> +x ~/.local/bin/tb<button class="copy-btn" onclick="copyInstall()">Copy</button></div>
 
     <h2>Agent Skill</h2>
-    <p class="note">For <a href="https://opencode.ai">OpenCode</a> and compatible agents.</p>
+    <p class="note"><a href="SKILL.md">SKILL.md</a>, for <a href="https://opencode.ai">OpenCode</a> and compatible agents.</p>
 
     <div class="codeblock" id="skill-install-block"><span class="cmd">mkdir</span> -p ~/.config/opencode/skills/tmux-bridge
 <span class="cmd">curl</span> -sLo ~/.config/opencode/skills/tmux-bridge/SKILL.md \
      <span class="str">https://maxeonyx.github.io/tmux-bridge/SKILL.md</span><button class="copy-btn" onclick="copySkillInstall()">Copy</button></div>
-
-    <div class="skill-block"><span class="comment">---</span>
-<span class="key">name:</span> <span class="str">tmux-bridge</span>
-<span class="key">description:</span> <span class="str">If a task requires interactive-only steps such as authentication, or background commands</span>
-<span class="comment">---</span>
-
-<span class="comment"># tmux-bridge</span>
-
-Use `<span class="cmd">tb</span>` for interactive commands (sudo, auth) or background tasks.
-If "No session specified", ask user to run `<span class="cmd">tb start</span>`.
-
-<span class="comment"># Install</span>
-<span class="cmd">curl</span> -Lo ~/.local/bin/tb <span class="str">https://tmux-bridge.maxeonyx.com/releases/tb-x86_64-linux</span>
-<span class="cmd">chmod</span> +x ~/.local/bin/tb
-
-<span class="comment"># Synchronous</span>
-<span class="cmd">tb run</span> <span class="str">--</span> sudo apt install foo
-
-<span class="comment"># Background tasks</span>
-<span class="cmd">tb launch</span> <span class="str">--</span> cargo build   <span class="comment"># Start background task</span>
-<span class="cmd">tb check</span> t1                 <span class="comment"># Check status</span>
-<span class="cmd">tb done</span> t1                  <span class="comment"># Close pane</span></div>
 
     <footer>
       <a href="https://github.com/maxeonyx/tmux-bridge">GitHub</a>

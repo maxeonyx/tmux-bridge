@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "tb"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "assert_cmd",
  "clap",
