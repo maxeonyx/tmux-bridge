@@ -3,6 +3,7 @@
 {
   packages = [
     pkgs.actionlint
+    pkgs.bashInteractive # the shell's own bash has no line editor
     pkgs.cargo
     pkgs.cargo-nextest
     pkgs.clippy

@@ -369,7 +369,8 @@ mod check_blank_lines {
         let session = TestSession::new();
         session.enter_shell("sh");
         session.send_main_pane_command("seq 1 100; clear; echo LATEST");
-        session.wait_for_main_check_output(|stdout| stdout.contains("LATEST\n"));
+        // The typed command ends in LATEST too
+        session.wait_for_main_check_output(|stdout| stdout.lines().any(|line| line == "LATEST"));
 
         session
             .tb_command()
