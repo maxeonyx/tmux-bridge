@@ -818,6 +818,42 @@ mod run_with_a_person_at_the_terminal {
         );
     }
 
+    /// The demo that opens the site is a real run, with `a7x` in place of this
+    /// session's random name.
+    #[test]
+    fn site_opens_with_an_answered_prompt() {
+        let script = r#"printf "Go on? "; read word; echo "said $word""#;
+        let session = TestSession::new();
+        let mut run = session.tb_command();
+        run.args(["run", "-t", session.target()]);
+        run.args(["--timeout", "120", "--", script]);
+
+        let output = thread::scope(|scope| {
+            let run = scope.spawn(move || run.output().expect("tb run should run"));
+            wait_for_pane_content(
+                &session.tmux_name(),
+                "the command's prompt, below the typed command that also has its words",
+                Duration::from_secs(10),
+                |content| content.trim_end().ends_with("\nGo on?"),
+            );
+            session.send_main_pane_command("maybe");
+            run.join().expect("tb run should finish")
+        });
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let shown = String::from_utf8(output.stdout).expect("output should be UTF-8");
+        let shown = shown.trim_end().replace('&', "&amp;").replace('<', "&lt;");
+
+        let command = format!("tb run -t a7x --timeout 120 -- '{script}'");
+        let demo = format!("<pre><span class=\"cmd\">$ {command}</span>\n{shown}</pre>");
+        let site = include_str!("../docs/index.html");
+        let first_block = site.find("<pre").map_or("", |start| &site[start..]);
+        assert!(
+            first_block.starts_with(&demo),
+            "the first code block in docs/index.html must be this real run:\n{demo}"
+        );
+    }
+
     #[test]
     fn half_typed_text_is_not_run_and_is_put_back() {
         let session = TestSession::new();
