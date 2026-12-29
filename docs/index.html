@@ -5,245 +5,42 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <title>tmux-bridge</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --bg: #f7f8f5;
-      --bg-elev: #fcfcfa;
-      --fg: #1b211d;
-      --muted: #5a655f;
-      --border: #d7ddd5;
-      --code-bg: #edf2eb;
-      --key: #b8322a;
-      --str: #2d7d46;
-      --cmd: #0f5f9a;
-      --comment: #6d7872;
-      --accent: #0f766e;
-      --shadow: 0 10px 30px -24px rgba(14, 26, 20, 0.3);
-      --radius: 10px;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #101512;
-        --bg-elev: #131b17;
-        --fg: #dfe8e2;
-        --muted: #9aa8a1;
-        --border: #2a3831;
-        --code-bg: #17211c;
-        --key: #ff8f86;
-        --str: #95dba7;
-        --cmd: #8cc7ff;
-        --comment: #819089;
-        --accent: #5eead4;
-        --shadow: 0 14px 38px -26px rgba(0, 0, 0, 0.6);
-      }
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: "IBM Plex Sans", "Avenir Next", "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--fg);
-      line-height: 1.6;
-      min-height: 100vh;
-      background-image: radial-gradient(circle at 15% -10%, color-mix(in srgb, var(--accent) 12%, transparent) 0%, transparent 45%);
-    }
-    .container {
-      max-width: 720px;
-      margin: 0 auto;
-      padding: 4rem 2rem;
-    }
-    h1 {
-      font-size: 2.5rem;
-      font-weight: 650;
-      letter-spacing: -0.02em;
-      margin-bottom: 0.5rem;
-    }
-    h2 {
-      font-size: 1.3rem;
-      font-weight: 600;
-      margin-top: 3rem;
-      margin-bottom: 1rem;
-    }
-    .tagline {
-      color: var(--muted);
-      font-size: 1.1rem;
-      margin-bottom: 3rem;
-    }
-    .screenshot {
-      width: 100%;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      margin-bottom: 3rem;
-      display: block;
-      box-shadow: var(--shadow);
-    }
-    .commands {
-      display: grid;
-      gap: 1.5rem;
-      margin-bottom: 3rem;
-    }
-    .command {
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1rem 1.25rem;
-      background: var(--bg-elev);
-      box-shadow: var(--shadow);
-    }
-    .command code {
-      font-family: "JetBrains Mono", "SF Mono", "Fira Code", "Consolas", monospace;
-      font-size: 0.9rem;
-      background: var(--code-bg);
-      padding: 0.15rem 0.4rem;
-      border-radius: 4px;
-    }
-    .command p {
-      color: var(--muted);
-      font-size: 0.9rem;
-      margin-top: 0.5rem;
-    }
-    .codeblock {
-      background: var(--code-bg);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1rem 1.25rem;
-      font-family: "JetBrains Mono", "SF Mono", "Fira Code", "Consolas", monospace;
-      font-size: 0.85rem;
-      margin-bottom: 1.5rem;
-      white-space: pre;
-      position: relative;
-      overflow-x: auto;
-      scrollbar-width: thin;
-      scrollbar-color: color-mix(in srgb, var(--accent) 45%, var(--border)) transparent;
-    }
-    .codeblock::-webkit-scrollbar { height: 8px; }
-    .codeblock::-webkit-scrollbar-track { background: transparent; }
-    .codeblock::-webkit-scrollbar-thumb {
-      background: color-mix(in srgb, var(--accent) 45%, var(--border));
-      border-radius: 999px;
-      border: 2px solid transparent;
-      background-clip: padding-box;
-    }
-    .codeblock-wide {
-      width: min(max(100%, 78vw), 1100px);
-      position: relative;
-      left: 50%;
-      transform: translateX(-50%);
-      border-radius: var(--radius);
-    }
-    @media (max-width: 860px) {
-      .codeblock-wide {
-        width: 100%;
-        left: 0;
-        transform: none;
-      }
-    }
-    .codeblock .comment { color: var(--comment); }
-    .codeblock .cmd { color: var(--cmd); font-weight: 500; }
-    .codeblock .str { color: var(--str); }
-    .copy-btn {
-      position: absolute;
-      top: 0.5rem;
-      right: 0.5rem;
-      background: color-mix(in srgb, var(--accent) 18%, var(--border));
-      border: none;
-      border-radius: 8px;
-      padding: 0.5rem 1rem;
-      font-size: 0.85rem;
-      font-weight: 500;
-      cursor: pointer;
-      color: var(--fg);
-      opacity: 0.8;
-      transition: opacity 0.15s;
-    }
-    .copy-btn:hover { opacity: 1; }
-    .note {
-      color: var(--muted);
-      font-size: 0.9rem;
-      margin-bottom: 1rem;
-    }
-    .note a {
-      color: var(--fg);
-    }
-    footer {
-      color: var(--muted);
-      font-size: 0.85rem;
-      border-top: 1px solid var(--border);
-      padding-top: 2rem;
-      margin-top: 2rem;
-    }
-    footer a {
-      color: var(--fg);
-      text-decoration: none;
-    }
-    footer a:hover { text-decoration: underline; }
-    .ecosystem {
-      margin-top: 0.6rem;
-    }
-  </style>
+  <link rel="stylesheet" href="https://tools.maxeonyx.com/site/v1.css">
 </head>
 <body>
-  <div class="container">
-    <h1>tmux-bridge</h1>
-    <p class="tagline">Let AI agents run commands in your terminal.</p>
+  <h1>tmux-bridge</h1>
+  <p>Let AI agents run commands in your terminal.</p>
 
-    <picture>
-      <source srcset="screenshot-dark.png" media="(prefers-color-scheme: dark)">
-      <img src="screenshot-light.png" alt="tmux-bridge in action" class="screenshot">
-    </picture>
+  <p>An agent runs a command that asks a question. You type <code>maybe</code> in the terminal you share.</p>
+<pre><span class="cmd">$ tb run -t a7x --timeout 120 -- 'printf "Go on? "; read word; echo "said $word"'</span>
+Go on? maybe
+said maybe</pre>
 
-    <div class="commands">
-      <div class="command">
-        <code>tb start</code>
-        <p>Human starts a session, gets a session ID to share with the agent.</p>
-      </div>
-      <div class="command">
-        <code>tb run -t a7x -- cargo build</code>
-        <p>Agent runs a command synchronously, waits for output.</p>
-      </div>
-      <div class="command">
-        <code>tb launch -t a7x -- npm run dev</code>
-        <p>Agent starts a background task in a split pane.</p>
-      </div>
-      <div class="command">
-        <code>tb check -t a7x t1</code>
-        <p>Agent checks status and output of a background task.</p>
-      </div>
-    </div>
+  <dl>
+    <dt><code>tb start</code></dt>
+    <dd>Human starts a session, gets a session ID to share with the agent.</dd>
+    <dt><code>tb run -t a7x -- cargo build</code></dt>
+    <dd>Agent runs a command synchronously, waits for output.</dd>
+    <dt><code>tb launch -t a7x -- npm run dev</code></dt>
+    <dd>Agent starts a background task in a split pane.</dd>
+    <dt><code>tb check -t a7x t1</code></dt>
+    <dd>Agent checks status and output of a background task.</dd>
+  </dl>
 
-    <h2>Install</h2>
-    <div class="codeblock codeblock-wide" id="install-block"><span class="comment"># Linux x86_64</span>
-<span class="cmd">curl</span> -Lo ~/.local/bin/tb <span class="str">https://tmux-bridge.maxeonyx.com/releases/tb-x86_64-linux</span>
-<span class="cmd">chmod</span> +x ~/.local/bin/tb<button class="copy-btn" onclick="copyInstall()">Copy</button></div>
+  <h2>Install</h2>
+  <p>For Linux x86_64, with <code>tmux</code> installed: <button onclick="navigator.clipboard.writeText(this.parentElement.nextElementSibling.textContent).then(() => { this.textContent = 'Copied!'; setTimeout(() => this.textContent = 'Copy', 1500) })">Copy</button></p>
+<pre><span class="cmd">curl</span> -Lo ~/.local/bin/tb <span class="str">https://tmux-bridge.maxeonyx.com/releases/tb-x86_64-linux</span>
+<span class="cmd">chmod</span> +x ~/.local/bin/tb</pre>
 
-    <h2>Agent Skill</h2>
-    <p class="note"><a href="SKILL.md">SKILL.md</a>, for <a href="https://opencode.ai">OpenCode</a> and compatible agents.</p>
-
-    <div class="codeblock" id="skill-install-block"><span class="cmd">mkdir</span> -p ~/.config/opencode/skills/tmux-bridge
+  <h2>Agent Skill</h2>
+  <p><a href="SKILL.md">SKILL.md</a>, for <a href="https://opencode.ai">OpenCode</a> and compatible agents. <button onclick="navigator.clipboard.writeText(this.parentElement.nextElementSibling.textContent).then(() => { this.textContent = 'Copied!'; setTimeout(() => this.textContent = 'Copy', 1500) })">Copy</button></p>
+<pre><span class="cmd">mkdir</span> -p ~/.config/opencode/skills/tmux-bridge
 <span class="cmd">curl</span> -sLo ~/.config/opencode/skills/tmux-bridge/SKILL.md \
-     <span class="str">https://maxeonyx.github.io/tmux-bridge/SKILL.md</span><button class="copy-btn" onclick="copySkillInstall()">Copy</button></div>
+     <span class="str">https://maxeonyx.github.io/tmux-bridge/SKILL.md</span></pre>
 
-    <footer>
-      <a href="https://github.com/maxeonyx/tmux-bridge">GitHub</a>
-      <p class="ecosystem">Part of <a href="https://tools.maxeonyx.com">maxeonyx agent-tools</a>: <a href="https://trunc.maxeonyx.com">trunc</a> | <a href="https://tmux-bridge.maxeonyx.com">tb</a> | <a href="https://dotsync.maxeonyx.com">dotsync</a> | <a href="https://tdd-ratchet.maxeonyx.com">tdd-ratchet</a> | <a href="https://oc.maxeonyx.com">oc</a></p>
-    </footer>
-  </div>
-
-  <script>
-    function copyInstall() {
-      const text = `curl -Lo ~/.local/bin/tb https://tmux-bridge.maxeonyx.com/releases/tb-x86_64-linux
-chmod +x ~/.local/bin/tb`;
-      navigator.clipboard.writeText(text);
-      event.target.textContent = 'Copied!';
-      setTimeout(() => event.target.textContent = 'Copy', 1500);
-    }
-    function copySkillInstall() {
-      const text = `mkdir -p ~/.config/opencode/skills/tmux-bridge
-curl -sLo ~/.config/opencode/skills/tmux-bridge/SKILL.md \
-     https://maxeonyx.github.io/tmux-bridge/SKILL.md`;
-      navigator.clipboard.writeText(text);
-      event.target.textContent = 'Copied!';
-      setTimeout(() => event.target.textContent = 'Copy', 1500);
-    }
-  </script>
+  <footer>
+    <p><a href="https://github.com/maxeonyx/tmux-bridge">GitHub</a></p>
+    <p>Part of <a href="https://tools.maxeonyx.com">maxeonyx agent-tools</a>: <a href="https://trunc.maxeonyx.com">trunc</a> | <a href="https://tmux-bridge.maxeonyx.com">tb</a> | <a href="https://dotsync.maxeonyx.com">dotsync</a> | <a href="https://tdd-ratchet.maxeonyx.com">tdd-ratchet</a> | <a href="https://oc.maxeonyx.com">oc</a></p>
+  </footer>
 </body>
 </html>
