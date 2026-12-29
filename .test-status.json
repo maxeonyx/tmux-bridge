@@ -131,7 +131,7 @@
     "tb::run$run_with_a_person_at_the_terminal::a_program_already_running_is_not_interrupted": "passing",
     "tb::run$run_with_a_person_at_the_terminal::another_pane_becoming_active_changes_nothing": "passing",
     "tb::run$run_with_a_person_at_the_terminal::half_typed_text_is_not_run_and_is_put_back": "passing",
-    "tb::run$run_with_a_person_at_the_terminal::site_opens_with_an_answered_prompt": "pending",
+    "tb::run$run_with_a_person_at_the_terminal::site_opens_with_an_answered_prompt": "passing",
     "tb::start$start::creates_tmux_session_with_auto_id": "passing",
     "tb::start$start::explicit_session_id_is_used": "passing",
     "tb::start$start::fails_when_not_interactive": "passing",
